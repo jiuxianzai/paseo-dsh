@@ -47,6 +47,10 @@ export class StdioTransport implements HarnessTransport {
     return this.#process.usage();
   }
 
+  activity(sessionId: string): ReturnType<DshProcess["activity"]> {
+    return this.#process.activity(sessionId);
+  }
+
   prompt(
     text: string,
     contentBlocks?: unknown[],

@@ -13,6 +13,7 @@
  * @module dsh-paseo/server/transport/contract
  */
 import type {
+  DshActivity,
   DshAnswer,
   DshApprovalRequest,
   DshAssistantFrame,
@@ -98,6 +99,13 @@ export interface HarnessTransport {
 
   /** Read the current context occupancy. */
   usage(): Promise<DshUsage>;
+
+  /**
+   * DSH work still running inside the host, checked before Paseo releases an
+   * idle runtime. Optional: a transport that cannot answer makes the session
+   * conservative (never released automatically) rather than risking a kill.
+   */
+  activity?(sessionId: string): Promise<DshActivity[]>;
 
   /** Send one prompt; resolves when accepted, not when the turn ends. */
   prompt(
