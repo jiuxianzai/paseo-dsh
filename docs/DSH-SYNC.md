@@ -36,7 +36,7 @@ Paseo 桌面
 
 ## 安装顺序
 
-1. **先装 DSH 侧**（`dsh-paseo-host`），它负责提供 socket 和同步：
+1. **先装 DSH 侧**（[`dsh-paseo-host`](https://www.npmjs.com/package/dsh-paseo-host)），它负责提供 socket 和同步：
    ```bash
    npm i -g dsh-paseo-host
    ```
