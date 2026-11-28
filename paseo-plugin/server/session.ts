@@ -25,19 +25,22 @@ import type {
   ProviderToolPolicy,
 } from "@getpaseo/plugin/server/provider";
 import type { JsonValue } from "./json-value";
-import {
-  DshProcess,
-  type DshAnswer,
-  type DshQuestion,
-  type DshQuestionRequest,
-  type DshAssistantFrame,
-  type DshRoute,
-  type DshSessionEvent,
-  type DshStatusEvent,
-  type DshUsage,
-  type DshApprovalRequest,
-  type DshAssistantStream,
+import type {
+  DshAnswer,
+  DshQuestion,
+  DshQuestionRequest,
+  DshAssistantFrame,
+  DshRoute,
+  DshSessionEvent,
+  DshStatusEvent,
+  DshUsage,
+  DshApprovalRequest,
+  DshAssistantStream,
 } from "./dsh-process";
+import { existsSync } from "node:fs";
+import { createTransport, type HarnessTransport, type HarnessTransportOptions } from "./transport/index";
+import { UnixSocketChannel } from "./transport/remote/unix-socket-channel";
+import { resolveTransportConfig, type TransportConfig } from "./transport-config";
 import { TimelineBuilder } from "./timeline";
 
 /** Modes Paseo offers in the composer. `plan` drives DSH's plan-mode service. */
@@ -80,6 +83,8 @@ export interface DshSessionOptions {
    * advertise only a subset of these, matching their supported controls.
    */
   capabilities: readonly string[];
+  /** Transport override; omission reads `~/.paseo/paseo-dsh-transport.json`. */
+  transport?: TransportConfig;
   emit(event: ProviderEvent): void;
   log(line: string): void;
 }
@@ -183,7 +188,7 @@ export class DshSession {
   #recentUserMessageSeqs = new Map<string, number>();
   #childTurnSeq = 0;
   #warnedNoSubsession = false;
-  #process: DshProcess | undefined;
+  #process: HarnessTransport | undefined;
   #route: DshRoute;
   #mode: string;
   #thinkingOption: string | undefined;
@@ -286,7 +291,17 @@ export class DshSession {
 
   /** Spawn the process, pin the route, and reconcile the requested mode. */
   async open(): Promise<void> {
-    const process = new DshProcess({
+    let transportConfig = this.#options.transport ?? resolveTransportConfig();
+    // The remote host is a process that can be closed. Falling back to stdio
+    // keeps the composer usable (the session just runs on its own process, as
+    // before the bridge existed) instead of failing the open outright.
+    if (transportConfig.kind === "remote" && !existsSync(transportConfig.socketPath)) {
+      this.#options.log(
+        `remote host socket missing at ${transportConfig.socketPath}; this session falls back to stdio`,
+      );
+      transportConfig = { kind: "stdio", socketPath: "" };
+    }
+    const transportOptions: HarnessTransportOptions = {
       cwd: this.#options.cwd,
       route: this.#route,
       sessionId: this.#dshSessionId,
@@ -325,11 +340,16 @@ export class DshSession {
         });
       },
       onProtocolError: (message) => this.#options.log(`protocol: ${message}`),
-    });
+    };
+    const process = createTransport(
+      transportConfig.kind,
+      transportOptions,
+      transportConfig.kind === "remote" ? { channel: new UnixSocketChannel(transportConfig.socketPath) } : {},
+    );
     this.#process = process;
     await process.start();
     this.#applyModelSelection(await process.setConfig({}));
-    if (this.#mode === "plan") {
+    if (this.#mode === "plan" && process.capabilities.plan) {
       await process.setPlan(true);
     }
     // Occupancy is published later, after the agent exists: measuring it here
@@ -403,7 +423,7 @@ export class DshSession {
    * skill rides a `/name` user message.
    */
   async loadCommands(): Promise<void> {
-    const commands = await this.#require().commands();
+    const commands = this.#require().capabilities.commands ? await this.#require().commands() : [];
     this.#commandKinds.clear();
     for (const command of commands) this.#commandKinds.set(command.name, command.kind);
     this.#options.emit({
@@ -419,6 +439,7 @@ export class DshSession {
 
   /** Read the current permission preset and the switchable ones, for the composer. */
   async loadPermission(): Promise<void> {
+    if (!this.#require().capabilities.permission) return;
     const permission = await this.#require().permission();
     if (!permission.available) return;
     this.#permission = permission.current;
@@ -433,6 +454,7 @@ export class DshSession {
    * profile that mounts no preset registry simply gets no Preset control.
    */
   async loadPresets(): Promise<void> {
+    if (!this.#require().capabilities.presets) return;
     const info = await this.#require().presets();
     if (!info.available) return;
     this.#preset = info.current ?? info.default;
@@ -464,7 +486,7 @@ export class DshSession {
     clearTimeout(this.#usageRefreshTimer);
     this.#usageRefreshTimer = undefined;
     const process = this.#process;
-    if (process === undefined) return;
+    if (process === undefined || !process.capabilities.usage) return;
     const generation = ++this.#usageGeneration;
     let snapshot: DshUsage;
     try {
@@ -627,7 +649,7 @@ export class DshSession {
       // its first appearance.
       let boundary: number | undefined;
       try {
-        boundary = await process.currentSeq();
+        boundary = process.capabilities.rewind ? await process.currentSeq() : undefined;
       } catch (error) {
         this.#options.log(`command boundary unavailable: ${messageOf(error)}`);
       }
@@ -795,6 +817,7 @@ export class DshSession {
     if (scope !== "conversation") {
       throw new Error(`rewind scope "${scope}" is not supported; only conversation state can be restored`);
     }
+    if (!this.#require().capabilities.rewind) throw new Error("this transport does not support rewinding");
     if (!isRecord(token)) throw new Error("rewind token is not an object");
     const seq = token["seq"];
     if (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq < 0) {
@@ -902,7 +925,7 @@ export class DshSession {
 
     if (changes.mode !== undefined && changes.mode !== null) {
       this.#mode = changes.mode === "plan" ? "plan" : "build";
-      await process.setPlan(this.#mode === "plan");
+      if (process.capabilities.plan) await process.setPlan(this.#mode === "plan");
     }
 
     const requestedPermission = changes.settings?.["permission"];
@@ -1083,7 +1106,7 @@ export class DshSession {
     }
   }
 
-  #require(): DshProcess {
+  #require(): HarnessTransport {
     if (this.#process === undefined || this.#closed) {
       throw new Error(`session ${this.id} is not open`);
     }

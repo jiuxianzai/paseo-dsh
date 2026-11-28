@@ -20,6 +20,7 @@ import {
   type ProviderThinkingOption,
 } from "@getpaseo/plugin/server/provider";
 import { DshProcess, type DshCatalog } from "./dsh-process";
+import { isPaseoInternalCwd, prepareInternalDshHome } from "./internal-session";
 import { DshSession, MODES, offersThinking, parseRoute } from "./session";
 
 const CAPABILITIES = [
@@ -379,11 +380,20 @@ class DshConnection implements ProviderConnection {
     // writing the profile default first and correcting it afterwards.
     const initialPreset =
       typeof settings["preset"] === "string" && settings["preset"] !== "" ? settings["preset"] : undefined;
+    // Paseo's own background plugins (the title helper and friends) must not
+    // surface as user sessions in DSH or fire the host's turn/end notifications.
+    // They run stdio-only, inside an isolated DSH home, so the desktop side never
+    // sees them at all.
+    const internal = isPaseoInternalCwd(config.cwd);
+    const env = internal
+      ? { ...(config.env ?? {}), DSH_HOME: prepareInternalDshHome() }
+      : (config.env ?? {});
     const session = new DshSession({
       sessionId,
       dshSessionId,
       cwd: config.cwd,
-      env: config.env ?? {},
+      env,
+      ...(internal ? { transport: { kind: "stdio" as const, socketPath: "" } } : {}),
       mcpServers: config.mcpServers,
       ...(config.systemPrompt === undefined ? {} : { systemPrompt: config.systemPrompt }),
       ...(config.toolPolicy === undefined ? {} : { toolPolicy: config.toolPolicy }),

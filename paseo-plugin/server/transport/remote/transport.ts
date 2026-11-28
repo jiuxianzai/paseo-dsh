@@ -1,0 +1,374 @@
+/**
+ * A `HarnessTransport` backed by a shared DSH Host.
+ *
+ * The transport owns the session subscription, not the session itself:
+ * `shutdown()` releases the follow stream and calls `session/close`, so a host
+ * session survives a Paseo reconnect. That is the whole point of the remote
+ * mode — the DSH desktop process stays the single live owner.
+ *
+ * @module dsh-paseo/server/transport/remote/transport
+ */
+import { randomUUID } from "node:crypto";
+import {
+  UnsupportedTransportCapabilityError,
+  type HarnessCapabilities,
+  type HarnessTransport,
+  type HarnessTransportKind,
+  type HarnessTransportOptions,
+} from "../contract";
+import type { DshCommand } from "../../dsh-process";
+import type { RemoteChannel } from "./channel";
+import {
+  REMOTE_METHODS,
+  REMOTE_PROTOCOL_VERSION,
+  RemoteProtocolError,
+  type RemoteHelloResult,
+  type RemoteServerFrame,
+  type RemoteSessionOpenRequest,
+  type RemoteSessionOpenResult,
+} from "./protocol";
+
+/**
+ * Baseline before `hello` answers. These are what a host that predates the
+ * `capabilities` field is assumed to support — deliberately conservative:
+ * advertising a bit the host cannot round-trip is worse than hiding the
+ * control, because the user waits on a card that never arrives.
+ */
+const REMOTE_CAPABILITIES: Readonly<HarnessCapabilities> = Object.freeze({
+  catalog: false,
+  // The host ships the session's user-invocable skills with `session/open`.
+  commands: true,
+  permission: false,
+  presets: false,
+  history: true,
+  rewind: false,
+  closeChild: false,
+  usage: false,
+  question: false,
+  steering: true,
+  images: false,
+  plan: false,
+});
+
+export class RemoteTransport implements HarnessTransport {
+  readonly kind: HarnessTransportKind = "remote";
+  #capabilities: HarnessCapabilities;
+  readonly #options: HarnessTransportOptions;
+  readonly #channel: RemoteChannel;
+  #unsubscribe: (() => void) | undefined;
+  /** Current connection is connected, negotiated, and opened. */
+  #ready = false;
+  /** A session/open has succeeded at least once; later opens are reconnects. */
+  #openedOnce = false;
+  /** Slash-menu entries the host reported with the last successful open. */
+  #commands: DshCommand[] = [];
+  #closed = false;
+
+  constructor(options: HarnessTransportOptions, channel: RemoteChannel) {
+    this.#options = options;
+    this.#channel = channel;
+    this.#capabilities = { ...REMOTE_CAPABILITIES };
+  }
+
+  /**
+   * What this host really supports. Starts at the pre-hello baseline and is
+   * replaced by the host's own answer on every connect, so the two sides can
+   * never drift: the host is the only one that knows whether it can raise a
+   * question card or an approval.
+   */
+  get capabilities(): Readonly<HarnessCapabilities> {
+    return this.#capabilities;
+  }
+
+  /**
+   * Connect, negotiate, and open (or resume) the host session.
+   *
+   * Safe to call again after the host went away: a desktop restart drops the
+   * unix socket, and the old channel would otherwise swallow requests until
+   * their timeout. A reconnect re-opens the same session id, which the host
+   * resumes; the route is only sent on the first open so a model picked in the
+   * composer is not reset.
+   */
+  async start(): Promise<void> {
+    if (this.#closed) return;
+    if (this.#ready && this.#channel.connected) return;
+    if (!this.#channel.connected) await this.#channel.connect();
+    const hello = await this.#channel.request<RemoteHelloResult>(REMOTE_METHODS.hello, {
+      protocolVersion: REMOTE_PROTOCOL_VERSION,
+      client: { name: "paseo-dsh", version: "spike" },
+    });
+    if (hello.protocolVersion !== REMOTE_PROTOCOL_VERSION) {
+      throw new RemoteProtocolError(
+        "REMOTE_PROTOCOL_MISMATCH",
+        `remote host speaks protocol ${String(hello.protocolVersion)}, this client speaks ${REMOTE_PROTOCOL_VERSION}`,
+      );
+    }
+    this.#adoptCapabilities(hello.capabilities);
+    const first = this.#openedOnce === false;
+    const request: RemoteSessionOpenRequest = {
+      sessionId: this.#options.sessionId,
+      cwd: this.#options.cwd,
+      ...(first
+        ? {
+            provider: this.#options.route.provider,
+            model: this.#options.route.model,
+            ...(this.#options.route.reasoningEffort === undefined
+              ? {}
+              : { reasoningEffort: this.#options.route.reasoningEffort }),
+            ...(this.#options.preset === undefined ? {} : { preset: this.#options.preset }),
+            ...(this.#options.systemPrompt === undefined ? {} : { systemPrompt: this.#options.systemPrompt }),
+            ...(this.#options.toolPolicy === undefined ? {} : { toolPolicy: this.#options.toolPolicy }),
+            ...(this.#options.mcpServers === undefined ? {} : { mcpServers: this.#options.mcpServers }),
+          }
+        : {}),
+    };
+    const opened = await this.#channel.request<RemoteSessionOpenResult>(REMOTE_METHODS.sessionOpen, request);
+    // A host that predates the field omits it; keep whatever was read before
+    // rather than emptying the menu on a reconnect.
+    if (Array.isArray(opened?.commands)) this.#commands = opened.commands;
+    // The channel keeps its listeners across reconnects, so subscribe once.
+    this.#unsubscribe ??= this.#channel.subscribe(frame => this.#handle(frame));
+    this.#ready = true;
+    this.#openedOnce = true;
+  }
+
+  /**
+   * Take the host's own capability set, ignoring anything that is not a
+   * boolean. A host that predates the field leaves the baseline in place, so a
+   * missing field never silently enables a control the host cannot answer.
+   */
+  #adoptCapabilities(advertised: Partial<HarnessCapabilities> | undefined): void {
+    if (advertised === undefined) return;
+    const merged: HarnessCapabilities = { ...REMOTE_CAPABILITIES };
+    for (const key of Object.keys(merged) as Array<keyof HarnessCapabilities>) {
+      const value = advertised[key];
+      if (typeof value === "boolean") merged[key] = value;
+    }
+    this.#capabilities = merged;
+  }
+
+  /**
+   * Run one call, reconnecting once when the carrier (not the request) failed.
+   *
+   * A timeout counts as a carrier failure: a half-open socket accepts the write
+   * and never answers, which is exactly what a host restart leaves behind.
+   */
+  async #call<T>(method: string, params?: unknown): Promise<T> {
+    try {
+      await this.start();
+      return await this.#channel.request<T>(method, params);
+    } catch (error) {
+      if (!isRecoverable(error)) throw error;
+      this.#ready = false;
+      this.#channel.disconnect();
+      await this.start();
+      return await this.#channel.request<T>(method, params);
+    }
+  }
+
+  #handle(frame: RemoteServerFrame): void {
+    switch (frame.type) {
+      case "event":
+        this.#options.onEvent(frame.payload);
+        return;
+      case "status":
+        this.#options.onStatus(frame.payload);
+        return;
+      case "child":
+        this.#options.onChild?.(frame.payload);
+        return;
+      case "assistant":
+        this.#options.onAssistantStream?.(frame.frame, frame.payload);
+        return;
+      case "question":
+        void this.#answerQuestion(frame.requestId, frame.request);
+        return;
+      case "approval":
+        void this.#resolveApproval(frame.requestId, frame.request);
+        return;
+      case "request-cancelled":
+        this.#options.onRequestCancelled?.(frame.requestId);
+        return;
+      case "protocol-error":
+        this.#options.onProtocolError(frame.message);
+        return;
+      default:
+        return;
+    }
+  }
+
+  async #answerQuestion(requestId: string, request: Parameters<HarnessTransportOptions["onQuestion"]>[0]): Promise<void> {
+    try {
+      const answer = await this.#options.onQuestion(request);
+      await this.#channel.request(REMOTE_METHODS.sessionAnswer, { requestId, answer });
+    } catch (error) {
+      this.#options.onProtocolError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async #resolveApproval(
+    requestId: string,
+    request: Parameters<NonNullable<HarnessTransportOptions["onApproval"]>>[0],
+  ): Promise<void> {
+    try {
+      const response = (await this.#options.onApproval?.(request)) ?? { behavior: "deny" as const };
+      await this.#channel.request(REMOTE_METHODS.sessionApproval, { requestId, response });
+    } catch (error) {
+      this.#options.onProtocolError(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  #unsupported(capability: keyof HarnessCapabilities): never {
+    throw new UnsupportedTransportCapabilityError(capability, this.kind);
+  }
+
+  async history(): Promise<Array<{ type: string; seq?: number; time?: number; data: unknown }>> {
+    const result = await this.#call<{ events?: Array<{ type: string; seq?: number; time?: number; data: unknown }> }>(
+      REMOTE_METHODS.sessionHistory,
+      { sessionId: this.#options.sessionId },
+    );
+    return result.events ?? [];
+  }
+
+  async prompt(
+    text: string,
+    contentBlocks?: unknown[],
+    delivery?: "auto" | "steer",
+    sessionId?: string,
+  ): Promise<{ disposition?: "started" | "steered" | "unavailable"; messageId?: string; seq?: number }> {
+    // A stable request id lets the transport retry after a host restart without
+    // admitting the same user message twice: the host dedupes on this id.
+    return await this.#call(REMOTE_METHODS.sessionPrompt, {
+      requestId: `paseo-${randomUUID()}`,
+      sessionId: sessionId ?? this.#options.sessionId,
+      contentBlocks: contentBlocks ?? [{ type: "text", text }],
+      ...(delivery === undefined ? {} : { delivery }),
+    });
+  }
+
+  async cancel(sessionId?: string): Promise<void> {
+    await this.#call(REMOTE_METHODS.sessionCancel, {
+      sessionId: sessionId ?? this.#options.sessionId,
+    });
+  }
+
+  async setConfig(changes: {
+    model?: string;
+    provider?: string;
+    reasoningEffort?: string | null;
+    preset?: string;
+  }): Promise<{ provider: string; model: string; reasoningEffort: string | null; preset?: string | null }> {
+    // `open()` calls this with `{}` to read the committed selection; the remote
+    // host has nothing to switch then, so report the route the session opened on.
+    if (changes.provider === undefined && changes.model === undefined
+      && changes.reasoningEffort === undefined && changes.preset === undefined) {
+      return {
+        provider: this.#options.route.provider,
+        model: this.#options.route.model,
+        reasoningEffort: this.#options.route.reasoningEffort ?? null,
+      };
+    }
+    const result = await this.#call<{
+      selected?: { provider: string; model: string; reasoningEffort: string | null; preset?: string | null };
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string | null;
+      preset?: string | null;
+    }>(REMOTE_METHODS.sessionSelectModel, {
+      sessionId: this.#options.sessionId,
+      ...changes,
+    });
+    // The Host controller wraps its answer as `{ selected: ... }` (the same
+    // shape its RPC returns); the stdio bridge returned the fields directly.
+    const selected = result.selected ?? result;
+    return {
+      provider: selected.provider ?? this.#options.route.provider,
+      model: selected.model ?? this.#options.route.model,
+      reasoningEffort: selected.reasoningEffort ?? null,
+      ...(selected.preset === undefined ? {} : { preset: selected.preset }),
+    };
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
+    try {
+      await this.#channel.request(REMOTE_METHODS.sessionClose, { sessionId: this.#options.sessionId });
+    } catch {
+      /* the host may have gone away; closing the carrier is still required */
+    }
+    this.#channel.close();
+  }
+
+  kill(): void {
+    this.#closed = true;
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
+    this.#channel.close();
+  }
+
+  catalog(): never {
+    return this.#unsupported("catalog");
+  }
+
+  /** The slash menu the host resolved for this session. */
+  async commands(): Promise<DshCommand[]> {
+    await this.start();
+    return [...this.#commands];
+  }
+
+  runCommand(): never {
+    return this.#unsupported("commands");
+  }
+
+  permission(): never {
+    return this.#unsupported("permission");
+  }
+
+  usage(): never {
+    return this.#unsupported("usage");
+  }
+
+  rewind(): never {
+    return this.#unsupported("rewind");
+  }
+
+  currentSeq(): never {
+    return this.#unsupported("rewind");
+  }
+
+  closeChild(): never {
+    return this.#unsupported("closeChild");
+  }
+
+  setPlan(): never {
+    return this.#unsupported("plan");
+  }
+
+  getPlan(): never {
+    return this.#unsupported("plan");
+  }
+
+  presets(): never {
+    return this.#unsupported("presets");
+  }
+
+  sessions(): never {
+    return this.#unsupported("history");
+  }
+}
+
+/**
+ * Whether a failed call is worth one reconnect.
+ *
+ * Connection-shaped failures are the only ones that can be fixed by reopening
+ * the carrier; a protocol or capability rejection must surface unchanged.
+ */
+function isRecoverable(error: unknown): boolean {
+  if (error instanceof RemoteProtocolError) return false;
+  if (error instanceof UnsupportedTransportCapabilityError) return false;
+  const message = error instanceof Error ? error.message : String(error);
+  return /timed out|socket closed|not connected|disconnected|EPIPE|ECONNRESET|ECONNREFUSED|ENOENT/i.test(message);
+}

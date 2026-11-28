@@ -42,6 +42,10 @@ What you get that the ACP boundary can't carry:
   history, and native DSH sessions can be imported from Paseo
 - A **DSH Plugins** page in the sidebar that lists the profile's bundles and
   can enable, install, remove and update them (new sessions pick up changes)
+- **DSH → Paseo import sync** (`~/.paseo/paseo-dsh-import-sync.json`): sessions
+  created in DSH — desktop, phone, CLI — are imported into Paseo, landing in the
+  workspace that owns their working directory. Off in the file, on by default
+  for sessions touched in the last 7 days; see [Import sync](docs/import-sync.md)
 
 Full documentation, the adoption guide, and 20 real defects with their fixes
 live in the main repository: **https://github.com/liuxing7954/paseo-dsh**
@@ -98,6 +102,10 @@ ACP 承载不了、而这里都有：
 - **会话恢复与导入**：重开会话会回放历史；并可从 Paseo 导入 DSH 原生会话
 - 左侧栏 **DSH Plugins** 页：列出 profile 里的 bundle，启停、安装、卸载、
   检查更新（新会话生效）
+- **DSH → Paseo 导入同步**（`~/.paseo/paseo-dsh-import-sync.json`）：在 DSH
+  桌面端 / 手机端 / CLI 建的会话会自动导入 Paseo，并落到其工作目录对应的
+  workspace 里。默认只同步最近 7 天有活动的会话；详见
+  [Import sync](docs/import-sync.md)
 
 完整文档、改造指南、以及 20 个真实缺陷的修复记录都在主仓库：
 **https://github.com/liuxing7954/paseo-dsh**

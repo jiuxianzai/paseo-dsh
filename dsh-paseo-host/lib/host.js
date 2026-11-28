@@ -1,0 +1,810 @@
+/**
+ * dsh-paseo-remote-host
+ *
+ * Host half of the paseo-dsh remote transport. It opens a **unix socket only**
+ * (0600, `<DSH_HOME>/paseo-remote.sock`) inside a DSH Host process and exposes
+ * the session controller's create / resolve / prompt / cancel / follow calls.
+ *
+ * Why not HTTP: Desktop is Electron, and its connection carrier is IPC, not a
+ * Web listener. A unix socket reaches the same cordis services without touching
+ * that carrier, without WebRTC, and without a network-facing port. The socket's
+ * file mode is the authentication: only the owning OS user can connect.
+ *
+ * Protocol: newline-delimited JSON. Client requests are
+ * `{ id, method, params }`; replies are `{ id, result }` or
+ * `{ id, error: { code, message } }`; server pushes are `{ frame: ... }`.
+ *
+ * @module dsh-paseo-remote-host
+ */
+import { randomUUID } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from "node:fs";
+import { createServer } from "node:net";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+/** Keep in lockstep with paseo-plugin/server/transport/remote/protocol.ts. */
+const PROTOCOL_VERSION = 1;
+
+const METHODS = {
+  hello: "hello",
+  open: "session/open",
+  history: "session/history",
+  close: "session/close",
+  prompt: "session/prompt",
+  cancel: "session/cancel",
+  archive: "session/archive",
+  selectModel: "session/select-model",
+  list: "session/list",
+  workspaces: "workspace/list",
+  answer: "session/answer",
+  approval: "session/approval",
+};
+
+export const HOST_DEFAULTS = {
+  enabled: true,
+  /** Empty means `<DSH_HOME>/paseo-remote.sock`. */
+  socketPath: "",
+  /** Follow window size requested from the session controller. */
+  maxMessages: 20,
+  /** Message budget for one history replay page, in messages rather than events. */
+  historyMessages: 200,
+  /** Write startup diagnostics to `<DSH_HOME>/paseo-remote-host.log`. */
+  debug: false,
+};
+
+function dshHome() {
+  const env = process.env.DSH_HOME;
+  return typeof env === "string" && env.trim() ? env.trim() : join(homedir(), ".dsh");
+}
+
+export function socketPathOf(options) {
+  const configured = typeof options.socketPath === "string" ? options.socketPath.trim() : "";
+  return configured || join(dshHome(), "paseo-remote.sock");
+}
+
+/**
+ * 启动诊断：桌面端的 logger 不落到可读文件，socket 没建起来时无从判断
+ * 是「插件没加载」还是「inject 没等到服务」。写一个小文件记录阶段。
+ */
+function trace(message) {
+  try {
+    const file = join(dshHome(), "paseo-remote-host.log");
+    try {
+      if (statSync(file).size > 256 * 1024) unlinkSync(file);
+    } catch {
+      /* 第一次写：文件还不存在 */
+    }
+    appendFileSync(file, `${new Date().toISOString()} ${message}\n`);
+  } catch {
+    /* 诊断写不出来不影响启动 */
+  }
+}
+
+/**
+ * 诊断：看 session controller 的依赖服务在这个 Host 里有没有注册。
+ *
+ * 只在 `config.debug: true` 时输出。桌面端的 logger 不进可读文件，socket 没建
+ * 起来时这个文件是唯一能区分「插件没加载」和「依赖服务没就绪」的地方。
+ */
+function probe(ctx, stage) {
+  const names = [
+    "agentDefaultModel", "agents", "attachments", "fileUploads", "fs", "llm", "remoteAccess",
+    "sessions", "sessionProjections", "sessionQuery", "typert", "typertGateway", "workspaceRegistry",
+    "sessionController", "sessionPersistence",
+  ];
+  const parts = names.map((name) => {
+    try {
+      const value = ctx.get(name);
+      return `${name}=${value === undefined ? "-" : "ok"}`;
+    } catch {
+      return `${name}=err`;
+    }
+  });
+  trace(`${stage} ${parts.join(" ")}`);
+}
+
+/** True only for an existing directory; `workspace.create` needs a real path. */
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function errorOf(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const code = error !== null && typeof error === "object" && typeof error.code === "string"
+    ? error.code
+    : "INTERNAL";
+  return { code, message };
+}
+
+
+/** Paseo route ids and Host catalog provider ids do not always match (opencode-go vs opencode). */
+function providerCandidates(provider) {
+  const out = [provider];
+  if (provider.endsWith("-go")) out.push(provider.slice(0, -3));
+  if (provider.includes("-")) out.push(provider.split("-")[0]);
+  return [...new Set(out)];
+}
+
+/** Apply one model selection, tolerating provider aliases and unsupported efforts. */
+async function applySelection(controller, sessionId, provider, model, reasoningEffort) {
+  let lastError;
+  const efforts = reasoningEffort === undefined ? [undefined] : [reasoningEffort, undefined];
+  for (const candidate of providerCandidates(provider)) {
+    for (const effort of efforts) {
+      try {
+        return await controller.selectModel({
+          sessionId,
+          provider: candidate,
+          model,
+          ...(effort === undefined ? {} : { reasoningEffort: effort }),
+        });
+      } catch (error) {
+        lastError = error;
+      }
+    }
+  }
+  throw lastError ?? new Error("no available model");
+}
+
+
+/** Internal Paseo plugin workspaces (title helper, etc.) must not surface in DSH. */
+function isInternalWorkspace(cwd) {
+  return typeof cwd === "string" && (cwd.includes("/.paseo/plugin-data/") || cwd.includes("/.paseo-plugin-data/"));
+}
+
+/**
+ * A hung skill source must not hang `session/open`: the session is usable
+ * without a slash menu, and Paseo waits on this reply before it can render.
+ */
+const SKILLS_READ_TIMEOUT_MS = 4000;
+
+/**
+ * The slash menu Paseo offers for one session: every user-invocable skill the
+ * composing Agent can see.
+ *
+ * DSH resolves a `userInvocable` policy on each skill so a human-facing catalog
+ * can advertise it, and a bare `/name` user message injects it. The host is the
+ * only side that knows the answer, so it ships the list with `session/open`
+ * rather than adding a second round trip for something read once per open.
+ *
+ * A missing service, a failing source, or a slow one degrades to "no menu" and
+ * never to a failed open; the reason goes to the diagnostic log because the
+ * desktop logger is not readable.
+ */
+async function userSkills(ctx, cwd, scope) {
+  let skills;
+  try {
+    skills = ctx.get("skills");
+  } catch (error) {
+    trace(`skills lookup failed: ${errorOf(error).message}`);
+    return [];
+  }
+  if (skills === undefined) {
+    trace("skills service is not mounted in this Host; the slash menu stays empty");
+    return [];
+  }
+
+  /** One bounded read. `undefined` means "no answer", which is not "no skills". */
+  const read = async (viewScope) => {
+    const timeout = new Promise(resolve => {
+      const timer = setTimeout(() => resolve(undefined), SKILLS_READ_TIMEOUT_MS);
+      timer.unref?.();
+    });
+    try {
+      const value = await Promise.race([
+        skills.list({ cwd, ...(viewScope === undefined ? {} : { scope: viewScope }) }),
+        timeout,
+      ]);
+      if (value === undefined) trace(`skills read timed out after ${SKILLS_READ_TIMEOUT_MS}ms`);
+      return value;
+    } catch (error) {
+      trace(`skills unavailable: ${errorOf(error).message}`);
+      return undefined;
+    }
+  };
+
+  let list = await read(scope);
+  // A profile that registers its skill providers on the global layer answers an
+  // agent-scoped read with nothing. Ask once more without the scope rather than
+  // shipping an empty menu, and record which read answered.
+  if (Array.isArray(list) && list.length === 0 && scope !== undefined) {
+    const global = await read(undefined);
+    if (Array.isArray(global) && global.length > 0) {
+      trace("agent-scoped skill read was empty; answered from the global layer");
+      list = global;
+    }
+  }
+  const out = [];
+  const seen = new Set();
+  for (const skill of Array.isArray(list) ? list : []) {
+    if (skill === null || typeof skill !== "object") continue;
+    if (skill.invocation?.userInvocable !== true) continue;
+    if (typeof skill.name !== "string" || skill.name === "" || seen.has(skill.name)) continue;
+    seen.add(skill.name);
+    out.push({
+      name: skill.name,
+      description: typeof skill.description === "string" ? skill.description : "",
+      kind: "skill",
+    });
+  }
+  // The only place a human can see whether the menu was filled: the desktop
+  // logger never reaches a readable file.
+  trace(`slash menu: ${out.length} user-invocable of ${Array.isArray(list) ? list.length : 0} skills`);
+  return out;
+}
+
+class Connection {
+  #ctx;
+  #socket;
+  #onClose;
+  #options;
+  #buffer = "";
+  #sessionId;
+  #followAbort;
+  #autoArchive = false;
+  #closed = false;
+  /** requestId -> { kind, resolve, reject, cleanup } for unanswered cards. */
+  #pending = new Map();
+  /** When `session/open` last claimed the session; the newest connection wins. */
+  #openedAt = 0;
+
+  constructor(ctx, socket, options, onClose) {
+    this.#ctx = ctx;
+    this.#socket = socket;
+    this.#options = options;
+    this.#onClose = onClose;
+  }
+
+  start() {
+    this.#socket.setEncoding("utf8");
+    this.#socket.on("data", chunk => this.#consume(chunk));
+    this.#socket.on("close", () => this.dispose());
+    this.#socket.on("error", () => this.dispose());
+  }
+
+  #consume(chunk) {
+    this.#buffer += chunk;
+    let newline = this.#buffer.indexOf("\n");
+    while (newline >= 0) {
+      const line = this.#buffer.slice(0, newline).trim();
+      this.#buffer = this.#buffer.slice(newline + 1);
+      if (line !== "") void this.#onLine(line);
+      newline = this.#buffer.indexOf("\n");
+    }
+  }
+
+  send(value) {
+    if (this.#closed) return;
+    try {
+      this.#socket.write(`${JSON.stringify(value)}\n`);
+    } catch {
+      this.dispose();
+    }
+  }
+
+  /** Whether this connection currently owns the session with that id. */
+  owns(sessionId) {
+    return this.#sessionId !== undefined && this.#sessionId === sessionId;
+  }
+
+  /** Stamp of the last `session/open`; newest wins when two sockets share one session. */
+  get openedAt() {
+    return this.#openedAt;
+  }
+
+  /**
+   * Push one question or approval frame and wait for the client's reply.
+   *
+   * DSH blocks the turn until this promise settles, so both exits are wired:
+   * the reply arrives on a later line as `session/answer` / `session/approval`,
+   * and a cancelled or dead request rejects instead of hanging forever.
+   */
+  ask(kind, request, signal) {
+    if (this.#closed) return Promise.reject(new Error("connection closed"));
+    const requestId = randomUUID();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        cleanup();
+        this.send({ frame: { type: "request-cancelled", requestId } });
+        reject(new Error("request cancelled"));
+      };
+      const cleanup = () => {
+        if (settled) return;
+        settled = true;
+        this.#pending.delete(requestId);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      if (signal?.aborted === true) {
+        reject(new Error("request cancelled"));
+        return;
+      }
+      this.#pending.set(requestId, { kind, resolve, reject, cleanup });
+      signal?.addEventListener("abort", onAbort, { once: true });
+      trace(`push ${kind} ${requestId}`);
+      this.send({ frame: { type: kind, requestId, request: { ...request, requestId } } });
+    });
+  }
+
+  /** Resolve one pending card from the client's reply. */
+  settle(requestId, kind, value) {
+    const entry = this.#pending.get(requestId);
+    if (entry === undefined) throw new Error(`no pending ${kind} request: ${requestId}`);
+    if (entry.kind !== kind) throw new Error(`pending request ${requestId} is a ${entry.kind}`);
+    entry.cleanup();
+    entry.resolve(value);
+  }
+
+  /**
+   * Whether this Host can deliver question cards. The `userQuestions` service is
+   * what raises the waterfall we answer on, so its absence is exactly the case
+   * where advertising `question: true` would hang a turn with no UI.
+   */
+  #supportsQuestions() {
+    try {
+      return this.#ctx.get("userQuestions") !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  pushStatus(sessionId, running) {
+    if (this.#sessionId === undefined || sessionId !== this.#sessionId) return;
+    this.send({
+      frame: { type: "status", payload: { sessionId, status: running ? "running" : "idle" } },
+    });
+  }
+
+  async #onLine(line) {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (message === null || typeof message !== "object") return;
+    if (typeof message.id !== "string" || typeof message.method !== "string") return;
+    try {
+      const result = await this.#dispatch(message.method, message.params ?? {});
+      this.send({ id: message.id, result });
+    } catch (error) {
+      this.send({ id: message.id, error: errorOf(error) });
+    }
+  }
+
+  async #dispatch(method, params) {
+    const controller = this.#ctx.get("sessionController");
+    if (controller === undefined) throw new Error("sessionController is unavailable in this Host");
+    switch (method) {
+      case METHODS.hello: {
+        const question = this.#supportsQuestions();
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          host: { id: "dsh-desktop", version: undefined },
+          capabilities: {
+            history: true,
+            // Cards settle over this socket. The composer's permission-preset
+            // read is a different call this host does not implement, so
+            // `permission` stays false; approval cards are unaffected because
+            // they arrive as events, not as a capability-gated startup read.
+            question,
+            permission: false,
+            steering: true,
+            images: false,
+            commands: true,
+          },
+        };
+      }
+      case METHODS.open:
+        return await this.#open(controller, params);
+      case METHODS.history:
+        return await this.#history(controller, params);
+      case METHODS.prompt:
+        return await this.#prompt(controller, params);
+      case METHODS.cancel:
+        return await this.#cancel(controller, params);
+      case METHODS.close:
+        this.#closeSession();
+        return {};
+      case METHODS.workspaces: {
+        const registry = this.#ctx.get("workspaceRegistry");
+        if (registry === undefined) throw new Error("workspaceRegistry is unavailable in this Host");
+        return {
+          items: registry.list().map(workspace => ({
+            id: workspace.id,
+            path: workspace.path,
+            title: workspace.title,
+            visible: workspace.sessionIds.length,
+            archived: registry.archivedSessionIds.length,
+          })),
+        };
+      }
+      case METHODS.list:
+        return await controller.list({ _request: {} }, new AbortController().signal);
+      case METHODS.selectModel: {
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+        if (sessionId === undefined) throw new Error("session/select-model requires an open session");
+        if (typeof params.provider !== "string" || typeof params.model !== "string") {
+          throw new Error("session/select-model requires provider and model");
+        }
+        return await applySelection(
+          controller,
+          sessionId,
+          params.provider,
+          params.model,
+          typeof params.reasoningEffort === "string" ? params.reasoningEffort : undefined,
+        );
+      }
+      case METHODS.archive: {
+        const registry = this.#ctx.get("workspaceRegistry");
+        if (registry === undefined) throw new Error("workspaceRegistry is unavailable in this Host");
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+        if (sessionId === undefined) throw new Error("session/archive requires a sessionId");
+        await registry.archiveSession(sessionId);
+        return {};
+      }
+      case METHODS.answer: {
+        const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        if (requestId === "") throw new Error("session/answer requires a requestId");
+        this.settle(requestId, "question", params.answer);
+        return {};
+      }
+      case METHODS.approval: {
+        const requestId = typeof params.requestId === "string" ? params.requestId : "";
+        if (requestId === "") throw new Error("session/approval requires a requestId");
+        // DSH's approval waterfall speaks grant strings, not Paseo's
+        // `allow`/`deny` pair. Anything that is not an explicit allow is a
+        // rejection: a malformed reply must never widen access.
+        const behavior = params.response?.behavior === "allow" ? "allowed-once" : "rejected";
+        this.settle(requestId, "approval", behavior);
+        return {};
+      }
+      default:
+        throw Object.assign(new Error(`unknown method: ${method}`), { code: "UNSUPPORTED_CAPABILITY" });
+    }
+  }
+
+  /**
+   * The stored conversation, for Paseo's timeline.
+   *
+   * Paseo asks for `history: "replay"` when it reopens an agent — after a daemon
+   * restart the timeline is rebuilt from this reply alone, so without it a
+   * reopened DSH agent looks like a brand-new empty conversation even though the
+   * session on disk is intact.
+   *
+   * The controller's page reader is cold-safe: it serves a persisted log whether
+   * or not an Agent is live, which is exactly the reopen case.
+   */
+  async #history(controller, params) {
+    const sessionId = typeof params.sessionId === "string" && params.sessionId !== ""
+      ? params.sessionId
+      : this.#sessionId;
+    if (sessionId === undefined) throw new Error("session/history requires a sessionId");
+    const page = await controller.events({
+      address: { kind: "session", sessionId },
+      maxMessages: this.#options.historyMessages ?? 200,
+    }, new AbortController().signal);
+    // `records` is a history-page union; only event entries carry a transcript
+    // row, and their payload is already the DSH event shape Paseo replays.
+    const events = (Array.isArray(page?.records) ? page.records : [])
+      .filter(record => record !== null && typeof record === "object" && record.type === "event" && record.event)
+      .map(record => record.event);
+    trace(`history replay: ${events.length} events for ${sessionId}`);
+    return { events };
+  }
+
+  async #open(controller, params) {
+    let sessionId = typeof params.sessionId === "string" && params.sessionId !== ""
+      ? params.sessionId
+      : randomUUID();
+    if (typeof params.cwd !== "string" || params.cwd === "") throw new Error("session/open requires cwd");
+    const registry = this.#ctx.get("workspaceRegistry");
+    let workspace = registry === undefined ? undefined : await registry.resolveByPath(params.cwd);
+    // `resolve` only finds an existing workspace. A session opened in a
+    // directory DSH has not seen yet would otherwise be created without a
+    // workspace id and land in "未分组" — create the record instead of leaving
+    // the grouping to chance.
+    if (workspace === undefined && registry !== undefined && isDirectory(params.cwd)) {
+      try {
+        workspace = await registry.create(params.cwd);
+        trace(`created workspace for ${params.cwd}`);
+      } catch (error) {
+        trace(`workspace create failed for ${params.cwd}: ${errorOf(error).message}`);
+        workspace = undefined;
+      }
+    }
+    // Resume an existing stored session first. `create()` only reuses a blank
+    // session; calling it for a session that already has messages creates a new
+    // one, which is how one Paseo conversation produced two DSH sessions.
+    let resumed = false;
+    try {
+      const existing = await controller.resolveAgent(sessionId);
+      resumed = existing !== undefined && existing !== null && !("error" in existing);
+    } catch {
+      resumed = false;
+    }
+    if (!resumed) {
+      const created = await controller.create({
+        sessionId,
+        ...(workspace === undefined ? { cwd: params.cwd } : { workspaceId: workspace.id }),
+        ...(typeof params.preset === "string" && params.preset !== "" ? { agentPreset: params.preset } : {}),
+      });
+      if (typeof created?.sessionId === "string" && created.sessionId !== "") sessionId = created.sessionId;
+    }
+    if (workspace !== undefined && ![...workspace.sessionIds].includes(sessionId)) {
+      await workspace.attachSession(sessionId);
+    }
+    if (typeof params.provider === "string" && typeof params.model === "string") {
+      await applySelection(
+        controller,
+        sessionId,
+        params.provider,
+        params.model,
+        typeof params.reasoningEffort === "string" ? params.reasoningEffort : undefined,
+      );
+    }
+    const resolved = await controller.resolveAgent(sessionId);
+    if (resolved !== undefined && resolved !== null && "error" in resolved) {
+      throw Object.assign(new Error(String(resolved.error)), { code: "SESSION_NOT_FOUND" });
+    }
+    // Read the slash menu against the Agent this session actually composed, so
+    // the menu matches the layers the model itself sees.
+    const scope = resolved === undefined || resolved === null ? undefined : resolved.agent;
+    const commands = await userSkills(this.#ctx, params.cwd, scope);
+    this.#sessionId = sessionId;
+    this.#openedAt = Date.now();
+    this.#autoArchive = isInternalWorkspace(params.cwd);
+    this.#followAbort?.abort();
+    const abort = new AbortController();
+    this.#followAbort = abort;
+    void this.#follow(controller, sessionId, abort.signal);
+    return { sessionId, commands };
+  }
+
+  async #follow(controller, sessionId, signal) {
+    try {
+      const frames = controller.follow({
+        address: { kind: "session", sessionId },
+        maxMessages: this.#options.maxMessages ?? 20,
+        assistantStream: true,
+      }, signal);
+      for await (const frame of frames) {
+        if (signal.aborted) return;
+        if (frame.type === "snapshot") continue;
+        if (frame.type === "assistant-stream") {
+          this.send({ frame: { type: "assistant", frame: frame.frame } });
+          continue;
+        }
+        if (frame.type === "event") {
+          this.send({ frame: { type: "event", payload: { sessionId, event: frame.event } } });
+          if (this.#autoArchive && frame.event?.type === "turn/end") {
+            // Internal helper sessions are one-shot: hide them from every list
+            // once their turn ends instead of leaving a near-duplicate row.
+            setTimeout(() => {
+              const registry = this.#ctx.get("workspaceRegistry");
+              if (registry !== undefined) void registry.archiveSession(sessionId).catch(() => {});
+            }, 1500);
+          }
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        this.send({ frame: { type: "protocol-error", message: errorOf(error).message } });
+      }
+    }
+  }
+
+  async #prompt(controller, params) {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+    if (sessionId === undefined) throw new Error("session/prompt requires an open session");
+    const blocks = Array.isArray(params.contentBlocks) ? params.contentBlocks : [];
+    const content = blocks
+      .filter(block => block !== null && typeof block === "object" && block.type === "text" && typeof block.text === "string")
+      .map(block => ({ type: "text", text: block.text }));
+    if (content.length === 0) content.push({ type: "text", text: String(params.text ?? "") });
+    await controller.prompt({
+      // The client sends a stable id so a reconnect retry is deduped by the
+      // session controller instead of admitting the same message twice.
+      requestId: typeof params.requestId === "string" && params.requestId !== "" ? params.requestId : randomUUID(),
+      sessionId,
+      mode: params.delivery === "steer" ? "steer" : "queue",
+      content,
+    }, new AbortController().signal);
+    return { disposition: "started" };
+  }
+
+  async #cancel(controller, params) {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+    if (sessionId === undefined) throw new Error("session/cancel requires an open session");
+    await controller.cancel({ sessionId });
+    return {};
+  }
+
+  #closeSession() {
+    this.#followAbort?.abort();
+    this.#followAbort = undefined;
+    this.#sessionId = undefined;
+  }
+
+  dispose() {
+    if (this.#closed) return;
+    this.#closed = true;
+    // DSH blocks on these promises. Reject every unanswered card before the
+    // socket goes away so a dropped Paseo never leaves a turn waiting on a
+    // client that will not reply.
+    for (const entry of [...this.#pending.values()]) {
+      entry.cleanup();
+      entry.reject(new Error("connection closed"));
+    }
+    this.#pending.clear();
+    this.#closeSession();
+    this.#onClose(this);
+    try {
+      this.#socket.end();
+    } catch {
+      /* already closed */
+    }
+  }
+}
+
+/**
+ * Start the socket host.
+ *
+ * Split out of the merged plugin entry so the same package can run the host,
+ * the sync loop and the live-status relay with one config object each.
+ *
+ * @param {import('@deepseek-ai/cordis').Context} ctx
+ * @param {object} [config] host-scoped config (`enabled`, `socketPath`, ...)
+ * @returns {() => void} disposer; safe to call after the context is gone
+ */
+export function startHostServer(ctx, config = {}) {
+  const options = { ...HOST_DEFAULTS, ...config };
+  if (options.enabled === false) return;
+  trace("apply");
+  if (options.debug === true) probe(ctx, "apply");
+
+  /**
+   * Filled once a connection opens a session. Until then every question falls
+   * through the waterfall to DSH's own UI, which is the right owner when Paseo
+   * is not the one driving the session.
+   */
+  let findConnection = () => undefined;
+
+  const normalizeAnswer = result => {
+    if (result !== null && typeof result === "object" && Array.isArray(result.answers)) {
+      return { answers: result.answers };
+    }
+    throw new Error("paseo remote host: the client returned a malformed question answer");
+  };
+
+  /**
+   * DSH -> Paseo. Registered once for the plugin's lifetime on the root
+   * context: the shipped ACP adapter claims these same waterfals the same way,
+   * and a scoped listener would miss agents created under another fiber. It is
+   * deliberately not tied to `sessionController` injection — a service reload
+   * must not silently drop the card path.
+   */
+  ctx.effect(() => {
+    // `user-questions/request` is raised as a scoped waterfall on the Agent's
+    // own fiber, so it only reaches listeners registered at or above that
+    // scope. A plugin context sits below the root but not on the agent's
+    // ancestor chain, so the listeners have to hang off `ctx.root`.
+    const root = ctx.root ?? ctx;
+    const offQuestions = root.on("user-questions/request", (request, next) => {
+      const sessionId = request?.agent?.session === undefined ? undefined : String(request.agent.session.id);
+      if (sessionId === undefined) {
+        trace("question: no agent on the request");
+        return next();
+      }
+      const connection = findConnection(sessionId);
+      if (connection === undefined) {
+        trace(`question: no connection owns ${sessionId}`);
+        return next();
+      }
+      trace(`question: routing ${sessionId}`);
+      return connection.ask("question", {
+        sessionId,
+        callId: request.wait?.callId === undefined ? null : String(request.wait.callId),
+        timed: request.wait?.timed === true,
+        questions: Array.isArray(request.questions) ? request.questions : [],
+      }, request.signal).then(normalizeAnswer);
+    });
+
+    const offApprovals = root.on("approval/request", (request, next) => {
+      const sessionId = request?.agent?.session === undefined ? undefined : String(request.agent.session.id);
+      if (sessionId === undefined) {
+        trace("approval: no agent on the request");
+        return next();
+      }
+      const connection = findConnection(sessionId);
+      if (connection === undefined) {
+        trace(`approval: no connection owns ${sessionId}`);
+        return next();
+      }
+      trace(`approval: routing ${sessionId}`);
+      return connection.ask("approval", {
+        sessionId,
+        callId: request.callId === undefined ? null : String(request.callId),
+        toolName: request.toolName,
+        ...(request.reason === undefined ? {} : { reason: request.reason }),
+      }, request.signal);
+    });
+
+    return () => {
+      offQuestions();
+      offApprovals();
+    };
+  }, "paseo-remote-host.cards");
+
+  ctx.inject(["sessionController"], (scoped) => {
+    trace("sessionController ready");
+    scoped.effect(() => {
+      const file = socketPathOf(options);
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        if (existsSync(file)) unlinkSync(file);
+      } catch (error) {
+        trace(`cannot prepare ${file}: ${String(error)}`);
+        scoped.logger?.warn?.(`[paseo-remote-host] cannot prepare ${file}: ${String(error)}`);
+        return () => {};
+      }
+
+      const connections = new Set();
+      const mine = sessionId => {
+        let best;
+        for (const connection of connections) {
+          if (!connection.owns(sessionId)) continue;
+          if (best === undefined || connection.openedAt > best.openedAt) best = connection;
+        }
+        return best;
+      };
+      findConnection = mine;
+      const server = createServer(socket => {
+        const connection = new Connection(scoped, socket, options, closed => connections.delete(closed));
+        connections.add(connection);
+        connection.start();
+      });
+      server.on("error", error => {
+        trace(`server error: ${String(error)}`);
+        scoped.logger?.warn?.(`[paseo-remote-host] socket error: ${String(error)}`);
+      });
+      server.listen(file, () => {
+        try {
+          chmodSync(file, 0o600);
+        } catch {
+          /* the umask may already have produced the right mode */
+        }
+        trace(`listening on ${file}`);
+        scoped.logger?.info?.(`[paseo-remote-host] listening on ${file}`);
+      });
+
+      const offStatus = scoped.on("api-session/status", (sessionId, running) => {
+        for (const connection of [...connections]) connection.pushStatus(sessionId, running);
+      });
+
+      return () => {
+        // Only clear the router if it still points at *this* incarnation: an
+        // injection reload builds a new one before the old disposer runs.
+        if (findConnection === mine) findConnection = () => undefined;
+        offStatus();
+        for (const connection of [...connections]) connection.dispose();
+        connections.clear();
+        try {
+          server.close();
+        } catch {
+          /* already closed */
+        }
+        try {
+          unlinkSync(file);
+        } catch {
+          /* already gone */
+        }
+      };
+    }, "paseo-remote-host");
+  });
+}

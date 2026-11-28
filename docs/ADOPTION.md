@@ -197,10 +197,10 @@ bridge）；模型侧必须在 profile 里声明图片模态（否则 DSH 把图
 它构造的对象。** 不要去推断"应该是什么形状"：
 
 ```bash
-# 在 app.asar 里定位适配器源码
+# 在 app.asar 里定位适配器源码（路径替换成你本机的 Paseo.app）
 node -e '
 const fs=require("fs");
-const b=fs.readFileSync("/Applications/Paseo.app/Contents/Resources/app.asar");
+const b=fs.readFileSync(process.env.PASEO_ASAR ?? "app.asar");
 const i=b.indexOf("buildPlanPermissionActions");
 console.log(b.slice(i-200,i+900).toString());
 '

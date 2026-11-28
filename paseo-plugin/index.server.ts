@@ -7,6 +7,7 @@ import { ensurePaseoProfile } from "./server/bootstrap";
 import { DshPlugins } from "./server/dsh-plugins";
 import { registerDshPluginsRpc } from "./server/dsh-plugins-rpc";
 import { createDshProvider } from "./server/provider";
+import { startImportSync } from "./server/import-sync";
 
 /**
  * Register the DeepSeek Harness provider, provisioning the DSH profile it needs.
@@ -104,7 +105,13 @@ export default function contribute(server: PluginServerContext) {
   const disposePlugins = registerDshPluginsRpc(server, manager);
   server.registerProvider(createDshProvider());
 
+  // Reverse direction: sessions created in DSH (desktop, mobile, CLI) are
+  // imported into Paseo so both clients see one list. Off unless the operator
+  // enables it; see ~/.paseo/paseo-dsh-import-sync.json.
+  const importSync = startImportSync();
+
   return () => {
+    importSync.stop();
     disposePlugins();
   };
 }

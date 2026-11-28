@@ -30,6 +30,7 @@
     "lib/",
     "bin/",
     "icon.svg",
+    "docs/",
     "README.md",
     "OVERVIEW.md",
     "OVERVIEW.zh-CN.md",
@@ -45,6 +46,9 @@
     "test:process": "node --test test/process.test.cjs",
     "test": "node --test test/*.test.cjs && node scripts/check-locales.mjs",
     "check:locales": "node scripts/check-locales.mjs"
+  },
+  "dependencies": {
+    "@getpaseo/client": "^0.16.0"
   },
   "peerDependencies": {
     "@getpaseo/plugin": ">=0.16.0"

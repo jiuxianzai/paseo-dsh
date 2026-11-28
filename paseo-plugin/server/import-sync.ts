@@ -1,0 +1,552 @@
+/**
+ * DSH → Paseo import sync.
+ *
+ * Paseo can already *import* a provider session: the daemon resumes it through
+ * the plugin provider and hangs the resulting agent in the workspace that owns
+ * the session's cwd. That is exactly the shape this plugin's provider needs, so
+ * the reverse direction is a matter of discovering new DSH sessions and asking
+ * the daemon to import them.
+ *
+ * The daemon RPC (`import_agent_request`) is not part of the plugin API surface
+ * (`PaseoApi` exposes agents/workspaces/terminals, not imports), so this module
+ * uses the Paseo CLI, which speaks that RPC with local-home credentials.
+ *
+ * Guiding rules:
+ * - one pass is bounded (`maxPerRun`), so a first backfill never floods Paseo;
+ * - the ledger remembers what was already handled, so deleting an imported
+ *   agent in Paseo does not have it come back on the next tick;
+ * - when the DSH desktop host is not running there is nothing to import (the
+ *   resume needs the host), so the pass is skipped silently rather than retried
+ *   in a hot loop.
+ *
+ * @module dsh-paseo/server/import-sync
+ */
+import { execFile } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, statSync, watch, writeFileSync, renameSync } from "node:fs";
+import { homedir } from "node:os";
+import { delimiter, join } from "node:path";
+import { UnixSocketChannel } from "./transport/remote/unix-socket-channel";
+import { resolveTransportConfig } from "./transport-config";
+import { PROVIDER_ID } from "./provider";
+import { connectDaemonImporter, type DaemonImporter } from "./import-daemon";
+import {
+  IMPORT_SYNC_DEFAULTS,
+  normalizeImportSyncConfig,
+  planImports,
+  type DshSessionSummary,
+  type ImportSyncConfig,
+  type ImportSyncLedgerEntry,
+} from "./import-sync-plan";
+
+const DEFAULT_CWD = "";
+
+/** Files this module owns; both live next to the daemon's other local state. */
+export function importSyncConfigPath(home = join(homedir(), ".paseo")): string {
+  return join(home, "paseo-dsh-import-sync.json");
+}
+
+export function importSyncStatePath(home = join(homedir(), ".paseo")): string {
+  return join(home, "paseo-dsh-import-sync-state.json");
+}
+
+interface ImportSyncState {
+  version: 1;
+  sessions: Record<string, ImportSyncLedgerEntry>;
+}
+
+function readJsonFile(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+function readConfig(path = importSyncConfigPath()): ImportSyncConfig {
+  return normalizeImportSyncConfig(readJsonFile(path));
+}
+
+function readState(path = importSyncStatePath()): ImportSyncState {
+  const raw = readJsonFile(path);
+  if (raw === null || typeof raw !== "object") return { version: 1, sessions: {} };
+  const sessions = (raw as { sessions?: unknown }).sessions;
+  const out: Record<string, ImportSyncLedgerEntry> = {};
+  if (sessions !== null && typeof sessions === "object") {
+    for (const [sessionId, value] of Object.entries(sessions as Record<string, unknown>)) {
+      if (value === null || typeof value !== "object") continue;
+      const entry = value as Record<string, unknown>;
+      const updatedAt = typeof entry.updatedAt === "number" ? entry.updatedAt : 0;
+      const importedAt = typeof entry.importedAt === "number" ? entry.importedAt : 0;
+      out[sessionId] = {
+        updatedAt,
+        importedAt,
+        ...(typeof entry.agentId === "string" ? { agentId: entry.agentId } : {}),
+      };
+    }
+  }
+  return { version: 1, sessions: out };
+}
+
+function writeState(state: ImportSyncState, path = importSyncStatePath()): void {
+  const temporary = `${path}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(state, null, 2)}\n`, "utf8");
+  renameSync(temporary, path);
+}
+
+/**
+ * Short-lived cache for the two filesystem scans a pass needs.
+ *
+ * The watcher can fire every few seconds while a turn streams. Re-reading ~500
+ * agent files (and a multi-MB workspace.json) on each of those would be pure
+ * waste: the ledger already prevents double imports, so a stale read is safe.
+ */
+const scanCache = new Map<string, { at: number; value: Set<string> }>();
+// Matches the watcher's minimum interval: the cache absorbs a burst of file
+// events, not a real gap between passes.
+const SCAN_TTL_MS = 8_000;
+
+function cachedScan(key: string, read: () => Set<string>): Set<string> {
+  const now = Date.now();
+  const hit = scanCache.get(key);
+  if (hit !== undefined && now - hit.at < SCAN_TTL_MS) return hit.value;
+  const value = read();
+  scanCache.set(key, { at: now, value });
+  return value;
+}
+
+/** Drop the cache entry so a just-imported session is not re-planned. */
+export function invalidateImportedScan(home = join(homedir(), ".paseo")): void {
+  scanCache.delete(`imported:${home}`);
+}
+
+/** Session ids of every agent record this provider already owns. */
+export function readImportedSessionIds(
+  home = join(homedir(), ".paseo"),
+  options: { fresh?: boolean } = {},
+): Set<string> {
+  if (options.fresh !== true) return cachedScan(`imported:${home}`, () => readImportedSessionIdsUncached(home));
+  return readImportedSessionIdsUncached(home);
+}
+
+function readImportedSessionIdsUncached(home: string): Set<string> {
+  const out = new Set<string>();
+  const root = join(home, "agents");
+  let buckets: string[];
+  try {
+    buckets = readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const bucket of buckets) {
+    const dir = join(root, bucket);
+    let files: string[];
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+      files = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const agent = readJsonFile(join(dir, file));
+      if (agent === null || typeof agent !== "object") continue;
+      const persistence = (agent as { persistence?: unknown }).persistence;
+      if (persistence === null || typeof persistence !== "object") continue;
+      const metadata = (persistence as { metadata?: unknown }).metadata;
+      if (metadata === null || typeof metadata !== "object") continue;
+      const plugin = (metadata as { pluginProviderPersistence?: unknown }).pluginProviderPersistence;
+      if (plugin === null || typeof plugin !== "object") continue;
+      const data = (plugin as { data?: unknown }).data;
+      if (data === null || typeof data !== "object") continue;
+      const sessionId = (data as { sessionId?: unknown }).sessionId;
+      if (typeof sessionId === "string" && sessionId !== "") out.add(sessionId);
+    }
+  }
+  return out;
+}
+
+/** Archived DSH session ids, read from the host's own registry. */
+function readArchivedSessionIds(dshHome: string): Set<string> {
+  return cachedScan(`archived:${dshHome}`, () => readArchivedSessionIdsUncached(dshHome));
+}
+
+function readArchivedSessionIdsUncached(dshHome: string): Set<string> {
+  const raw = readJsonFile(join(dshHome, "storages", "workspace.json"));
+  const out = new Set<string>();
+  if (raw === null || typeof raw !== "object") return out;
+  const global = (raw as { global?: unknown }).global;
+  if (global === null || typeof global !== "object") return out;
+  const archived = (global as { archivedSessionIds?: unknown }).archivedSessionIds;
+  if (!Array.isArray(archived)) return out;
+  for (const value of archived) if (typeof value === "string") out.add(value);
+  return out;
+}
+
+function titleOf(row: Record<string, unknown>): string | null {
+  const projections = row.projections;
+  if (projections === null || typeof projections !== "object") return null;
+  const values = (projections as { values?: unknown }).values;
+  if (values === null || typeof values !== "object") return null;
+  const title = (values as { title?: unknown }).title;
+  return typeof title === "string" && title !== "" ? title : null;
+}
+
+function hasSubagent(row: Record<string, unknown>): boolean {
+  const projections = row.projections;
+  if (projections === null || typeof projections !== "object") return false;
+  const values = (projections as { values?: unknown }).values;
+  if (values === null || typeof values !== "object") return false;
+  const subagent = (values as { subagent?: unknown }).subagent;
+  return subagent !== null && subagent !== undefined && typeof subagent === "object";
+}
+
+/** Reduce one `session/list` row; unknown shapes are dropped, not guessed. */
+export function toSessionSummary(row: unknown): DshSessionSummary | null {
+  if (row === null || typeof row !== "object") return null;
+  const record = row as Record<string, unknown>;
+  const sessionId = record.sessionId;
+  if (typeof sessionId !== "string" || sessionId === "") return null;
+  const cwd = typeof record.cwd === "string" ? record.cwd : DEFAULT_CWD;
+  return {
+    sessionId,
+    cwd,
+    title: titleOf(record),
+    updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : 0,
+    running: record.running === true,
+    blank: record.blank === true,
+    subagent: hasSubagent(record),
+    archived: false,
+  };
+}
+
+/** Path to the Paseo CLI. Explicit path > env > app bundle > PATH. */
+export function resolvePaseoCli(explicit?: string): string | null {
+  const candidates: string[] = [];
+  if (typeof explicit === "string" && explicit.trim() !== "") candidates.push(explicit.trim());
+  if (typeof process.env.PASEO_CLI === "string" && process.env.PASEO_CLI.trim() !== "") {
+    candidates.push(process.env.PASEO_CLI.trim());
+  }
+  // The plugin runs inside the app bundle, so walking up from the executable is
+  // the most reliable way to find the CLI that ships with the daemon we talk to.
+  const execPath = process.execPath;
+  const marker = execPath.indexOf(".app/Contents/");
+  if (marker !== -1) {
+    const bundle = execPath.slice(0, marker + ".app".length);
+    candidates.push(join(bundle, "Contents", "Resources", "bin", "paseo"));
+  }
+  for (const path of candidates) {
+    if (existsSync(path)) return path;
+  }
+  // Fall back to PATH so a globally installed CLI still wins over nothing.
+  for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+    if (dir === "") continue;
+    const path = join(dir, "paseo");
+    if (existsSync(path)) return path;
+  }
+  return null;
+}
+
+export interface ImportSyncOptions {
+  /** Where the daemon keeps its local state; defaults to `~/.paseo`. */
+  paseoHome?: string;
+  /** Where DSH keeps its sessions; defaults to `$DSH_HOME` or `~/.dsh`. */
+  dshHome?: string;
+  /** Test seam: builds the DSH socket carrier. */
+  createChannel?: (socketPath: string) => UnixSocketChannel;
+  /** Test seam: overrides the resolved transport socket. */
+  socketPath?: string;
+  /** Test seam: runs one `paseo import`; resolves with the agent id. */
+  importSession?: (session: ImportPlanQueueEntry) => Promise<{ agentId?: string; alreadyImported?: boolean }>;
+  /** Test seam: opens the daemon-side importer. */
+  importer?: () => Promise<DaemonImporter | null>;
+  /** Set false in tests that must not touch the filesystem watcher. */
+  watch?: boolean;
+  log?: (line: string) => void;
+  /** Skip the initial delay; tests use it. */
+  immediate?: boolean;
+}
+
+interface ImportPlanQueueEntry {
+  sessionId: string;
+  cwd: string;
+  title: string | null;
+  updatedAt: number;
+  running: boolean;
+}
+
+/** Handle returned by {@link startImportSync}; `runOnce` is the test/CLI seam. */
+export interface ImportSyncRuntime {
+  /** Stop the loop; an in-flight pass finishes on its own. */
+  stop(): void;
+  /** Run one pass now (also used by tests). */
+  runOnce(): Promise<void>;
+}
+
+/**
+ * Start the background sync. Best-effort by design: every failure is logged and
+ * the loop keeps running, because a broken pass must never take the provider
+ * down with it.
+ */
+export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRuntime {
+  const paseoHome = options.paseoHome ?? join(homedir(), ".paseo");
+  const dshHome = options.dshHome ?? (process.env.DSH_HOME?.trim() || join(homedir(), ".dsh"));
+  const log = options.log ?? ((line: string) => process.stderr.write(`[dsh-paseo] import-sync ${line}\n`));
+  const createChannel = options.createChannel ?? ((socketPath: string) => new UnixSocketChannel(socketPath, 20_000));
+
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
+  let cli: string | null | undefined;
+  const failures = new Map<string, number>();
+  const handled = new Set<string>();
+
+  const configPath = importSyncConfigPath(paseoHome);
+  const statePath = importSyncStatePath(paseoHome);
+
+  const importOne = async (entry: ImportPlanQueueEntry): Promise<{ agentId?: string; alreadyImported?: boolean }> => {
+    if (options.importSession !== undefined) return options.importSession(entry);
+    if (cli === undefined) cli = resolvePaseoCli();
+    if (cli === null) throw new Error("paseo CLI not found");
+    const handle = `plugin:${JSON.stringify({ version: 1, data: { sessionId: entry.sessionId } })}`;
+    const args = ["import", handle, "--provider", PROVIDER_ID, "--cwd", entry.cwd, "--json", "--no-color"];
+    const envHome = process.env.PASEO_HOME?.trim();
+    if (envHome !== undefined && envHome !== "") args.push("--home", envHome);
+    return await new Promise((resolve, reject) => {
+      execFile(cli as string, args, { timeout: 120_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+        const parsed = parseCliJson(stdout);
+        const cliError = parsed?.error;
+        if (cliError !== undefined && cliError !== null && typeof cliError === "object") {
+          const message = String((cliError as { message?: unknown }).message ?? "");
+          if (message.includes("already imported")) {
+            resolve({ alreadyImported: true });
+            return;
+          }
+          reject(new Error(message || "import failed"));
+          return;
+        }
+        if (error !== null) {
+          reject(new Error(firstLine(stderr) || error.message));
+          return;
+        }
+        const agentId = parsed?.agentId;
+        if (typeof agentId === "string") {
+          resolve({ agentId });
+          return;
+        }
+        reject(new Error("import returned no agentId"));
+      });
+    });
+  };
+
+  // Declared up front so a pass can retry a watcher that failed to attach
+  // (session directory created later, FSEvents hiccup) on the next tick.
+  let startWatcher: (() => void) | undefined;
+
+  const pass = async (): Promise<void> => {
+    if (running || stopped) return;
+    running = true;
+    try {
+      const config = readConfig(configPath);
+      if (!config.enabled) return;
+
+      const transport = resolveTransportConfig();
+      if (options.socketPath === undefined) {
+        if (transport.kind !== "remote") return; // stdio-only setups have no host to list
+        if (!existsSync(transport.socketPath)) return; // desktop host is not up
+      }
+      const socketPath = options.socketPath ?? transport.socketPath;
+
+      // Cheap file work first: nothing else matters without candidates.
+      const archived = readArchivedSessionIds(dshHome);
+      const imported = readImportedSessionIds(paseoHome);
+      const state = readState(statePath);
+
+      const channel = createChannel(socketPath);
+      let rows: unknown[];
+      try {
+        await channel.connect();
+        await channel.request("hello", { protocolVersion: 1, client: { name: "dsh-paseo-import-sync", version: "1" } });
+        const listed = (await channel.request("session/list", {})) as { items?: unknown[] } | undefined;
+        rows = Array.isArray(listed?.items) ? listed.items : [];
+      } catch (error) {
+        // A stale socket outlives the host that owned it (desktop restart or
+        // crash): the file exists, nobody listens. That is the normal "host is
+        // not up" state, not a sync failure — skip quietly instead of logging an
+        // error on every poll and every file event.
+        channel.close();
+        if (isHostUnavailable(error)) return;
+        throw error;
+      } finally {
+        channel.close();
+      }
+
+      const sessions: DshSessionSummary[] = [];
+      for (const row of rows) {
+        const summary = toSessionSummary(row);
+        if (summary === null) continue;
+        summary.archived = archived.has(summary.sessionId);
+        sessions.push(summary);
+      }
+
+      const ledger: Record<string, ImportSyncLedgerEntry> = { ...state.sessions };
+      // Sessions imported earlier in this process may not be visible in the
+      // agent files yet; treat them as imported instead of re-importing them.
+      const importedSessionIds = new Set(imported);
+      for (const sessionId of handled) importedSessionIds.add(sessionId);
+
+      const plan = planImports({ sessions, importedSessionIds, ledger, config });
+      if (plan.length === 0) return;
+
+      log(`picked ${plan.length} of ${sessions.length} sessions`);
+
+      // Prefer the daemon client: only it can put a session in a workspace of
+      // its own, which is what makes an import visible in the sidebar. The CLI
+      // stays as a fallback for a home where the local credential is missing.
+      let importer: DaemonImporter | null = null;
+      if (options.importSession === undefined) {
+        const factory =
+          options.importer ??
+          (() => connectDaemonImporter({ paseoHome, log: (line: string) => log(`daemon: ${line}`) }));
+        importer = await factory();
+      }
+
+      try {
+        for (const entry of plan) {
+          if (stopped) return;
+          if ((failures.get(entry.sessionId) ?? 0) >= 3) continue;
+          try {
+            const result =
+              importer !== null
+                ? config.workspaceMode === "per-session"
+                  ? await importer.importIntoOwnWorkspace(entry)
+                  : await importer.importIntoSharedWorkspace(entry)
+                : await importOne(entry);
+            handled.add(entry.sessionId);
+            state.sessions[entry.sessionId] = {
+              updatedAt: entry.updatedAt,
+              importedAt: Date.now(),
+              ...(result.agentId !== undefined ? { agentId: result.agentId } : {}),
+            };
+            writeState(state, statePath);
+            log(
+              result.alreadyImported === true
+                ? `already imported ${entry.sessionId}`
+                : `imported ${entry.sessionId} -> ${result.agentId ?? "?"}`,
+            );
+          } catch (error) {
+            const count = (failures.get(entry.sessionId) ?? 0) + 1;
+            failures.set(entry.sessionId, count);
+            log(`import failed ${entry.sessionId} (${count}/3): ${messageOf(error)}`);
+          }
+        }
+      } finally {
+        await importer?.close();
+      }
+    } catch (error) {
+      log(`pass failed: ${messageOf(error)}`);
+    } finally {
+      running = false;
+      startWatcher?.();
+    }
+  };
+
+  const schedule = (delay: number): void => {
+    if (stopped) return;
+    timer = setTimeout(() => {
+      void pass().finally(() => {
+        if (stopped) return;
+        schedule(readConfig(configPath).pollMs);
+      });
+    }, delay);
+    timer.unref?.();
+  };
+
+  // Event-driven trigger. DSH appends to its own session logs, so a new session
+  // — and the first message in it — shows up as a filesystem event. The watcher
+  // is a signal only: the pass still asks the host for the authoritative list.
+  // Polling remains as the fallback for a missed event (watch limits, host
+  // restart, plugin reload), so `pollMs` can be coarse.
+  let watcher: ReturnType<typeof watch> | undefined;
+  let pending: ReturnType<typeof setTimeout> | undefined;
+  let lastPassAt = 0;
+
+  const trigger = (): void => {
+    if (stopped || options.watch === false) return;
+    if (pending !== undefined) return;
+    const wait = Math.max(1_500, lastPassAt + 8_000 - Date.now());
+    pending = setTimeout(() => {
+      pending = undefined;
+      lastPassAt = Date.now();
+      void pass();
+    }, wait);
+    pending.unref?.();
+  };
+
+  startWatcher = (): void => {
+    if (options.watch === false || watcher !== undefined) return;
+    try {
+      watcher = watch(join(dshHome, "sessions"), { recursive: true }, (_event, filename) => {
+        // Every committed event lands in a session log; anything else is noise.
+        if (filename === null || String(filename).includes("session.")) trigger();
+      });
+      watcher.on("error", () => {
+        watcher?.close();
+        watcher = undefined;
+      });
+    } catch {
+      watcher = undefined; // the poll fallback still covers it
+    }
+  };
+
+  startWatcher();
+  schedule(options.immediate === true ? 0 : 20_000);
+
+  return {
+    stop() {
+      stopped = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (pending !== undefined) clearTimeout(pending);
+      watcher?.close();
+      watcher = undefined;
+    },
+    runOnce: async () => {
+      lastPassAt = Date.now();
+      await pass();
+      startWatcher();
+    },
+  };
+}
+
+/** Connection-level failures mean "the desktop host is not there right now". */
+function isHostUnavailable(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (typeof code === "string") {
+    if (code === "ECONNREFUSED" || code === "ENOENT" || code === "ECONNRESET" || code === "EPIPE") return true;
+  }
+  const message = messageOf(error);
+  return /ECONNREFUSED|ENOENT|ECONNRESET|EPIPE|socket hang up/i.test(message);
+}
+
+function parseCliJson(stdout: string): Record<string, unknown> | undefined {
+  const text = stdout.trim();
+  if (text === "") return undefined;
+  // The CLI prints one JSON document; tolerate a log line before it.
+  const start = text.indexOf("{");
+  if (start === -1) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text.slice(start));
+    return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function firstLine(text: string): string {
+  return text.split("\n").map((line) => line.trim()).find((line) => line !== "") ?? "";
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export { IMPORT_SYNC_DEFAULTS };

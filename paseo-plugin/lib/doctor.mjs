@@ -41,15 +41,10 @@ function run(cmd, args) {
 }
 
 function findPaseo() {
-  // Prefer the app-bundled CLI: a `paseo` on PATH is often a stale npm install.
+  // Explicit override first: a `paseo` on PATH is often a stale npm install.
   if (process.env.PASEO_CLI) {
     const version = run(process.env.PASEO_CLI, ["--version"]);
     if (version !== undefined) return { cmd: process.env.PASEO_CLI, version };
-  }
-  const bundled = "/Applications/Paseo.app/Contents/Resources/bin/paseo";
-  if (existsSync(bundled)) {
-    const v = run(bundled, ["--version"]);
-    if (v !== undefined) return { cmd: bundled, version: v };
   }
   const v = run("paseo", ["--version"]);
   if (v !== undefined) return { cmd: "paseo", version: v };
@@ -99,7 +94,7 @@ export function runDoctor() {
       "paseo CLI version not checked",
       process.platform === "win32"
         ? "the Windows desktop app can run without a PATH CLI; verify its version in the app (Paseo >= 0.9.2)"
-        : "expected `paseo` on PATH, PASEO_CLI, or /Applications/Paseo.app",
+        : "expected `paseo` on PATH; set PASEO_CLI to the app's bin/paseo if it is not",
     );
   } else if (Number(paseo.version.match(/\d+\.(\d+)/)?.[1] ?? 0) < 9) {
     report("warn", `paseo ${paseo.version}`, "needs Paseo >= 0.9.2 for the direct provider plugin API");

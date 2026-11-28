@@ -1,3 +1,6 @@
+// Tests must not follow the developer machine's remote-transport override.
+process.env.DSH_PASEO_TRANSPORT = "stdio";
+
 // Load repository TS modules in tests without leaving compiled artifacts behind.
 const fs = require("node:fs");
 const ts = require("typescript");

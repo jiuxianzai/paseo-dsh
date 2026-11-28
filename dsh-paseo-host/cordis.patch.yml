@@ -1,0 +1,28 @@
+# dsh-paseo-host 的装载层。
+#
+# 一个包，两件事：
+#   host —— 在 Desktop/Host 进程里开一个仅本机可访问的 unix socket（0600），
+#           给 paseo-dsh 的 remote transport 提供 create/prompt/cancel/follow。
+#   sync —— 把 Paseo 的 paseo-dsh 会话按 cwd 归到 DSH 工作区，并同步归档/标题；
+#           stdio 模式下还用 liveStatus 跨进程转发运行状态。
+#
+# 装到不同 profile 时用同一份配置结构，按需关掉不需要的一半：
+#   desktop profile：host.enabled=true  + sync.ownership=true  + liveStatusRelay=true
+#   paseo   profile：host.enabled=false + sync.syncTitle=true  + liveStatusWrite=true
+- insert:
+    - id: paseo-host
+      name: dsh-paseo-host
+      config:
+        enabled: true
+        host:
+          enabled: true
+          # 空串 = <DSH_HOME>/paseo-remote.sock
+          socketPath: ''
+        sync:
+          # 只有 desktop 侧写 workspace.json，避免多进程互相覆盖。
+          ownership: true
+          syncTitle: false
+          syncArchive: true
+          intervalMs: 30000
+        liveStatusWrite: false
+        liveStatusRelay: true
