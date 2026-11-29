@@ -137,6 +137,16 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 - **DSH → Paseo**：归档会写 `~/.dsh/storages/workspace.json`，paseo-dsh 监听该文件，去抖 0.6 秒后把对应 Paseo agent 归档，实测 **0.7 秒**。只处理已导入过的会话。
 - **恢复**：默认不自动恢复（`unarchiveFromPaseo` 关闭），避免误伤两边手动归档的会话。
 
+### 运行中状态（Paseo 侧显示 spinner）
+
+DSH 里正在跑的会话，Paseo 侧边栏和会话头部会显示「运行中」。两条来源：
+
+- **状态变化**：host 监听 `api-session/status`，切换 running/idle 时推 `status` 帧。
+- **打开时补一次**：`status` 帧只在变化时推，如果 Paseo 是在 turn 中途才打开/导入这个会话，
+  它会错过那一次变化。所以 `session/open` 之后 transport 会调一次 `session/status` 读当前快照。
+
+> 只补快照、不轮询：两个方向都由事件驱动，没有定时器。
+
 ## 故障排查
 
 | 现象 | 先看 |
@@ -147,6 +157,7 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 | 提问卡片不弹 | host hello 的 `question` 是否为 `true`；DSH profile 是否加载了 `dsh-user-questions` |
 | 归档没同步（Paseo → DSH） | `sync.syncArchive` 是否为 `true`；靠 `fs.watch` 事件触发，若 watch 失效会退回 `sync.intervalMs`（默认 2 分钟） |
 | 归档没同步（DSH → Paseo） | `import-sync.syncArchive` 是否为 `true`；只对**已导入过**的会话生效；轮询最长 120 秒 |
+| Paseo 里看不到「运行中」 | 宿主是否是本次更新后的版本（`session/status` 方法存在）；DSH 在 turn 中途被打开时会补一次快照，旧 host 只能等下一次状态变化 |
 | 想退回旧行为 | 删掉 `paseo-dsh-transport.json`，新会话回到 `stdio` |
 
 ## 已知边界

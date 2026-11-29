@@ -40,6 +40,7 @@ const METHODS = {
   approval: "session/approval",
   rewind: "session/rewind",
   currentSeq: "session/current-seq",
+  status: "session/status",
 };
 
 export const HOST_DEFAULTS = {
@@ -176,6 +177,20 @@ async function applySelection(controller, sessionId, provider, model, reasoningE
 /** Internal Paseo plugin workspaces (title helper, etc.) must not surface in DSH. */
 function isInternalWorkspace(cwd) {
   return typeof cwd === "string" && (cwd.includes("/.paseo/plugin-data/") || cwd.includes("/.paseo-plugin-data/"));
+}
+
+/**
+ * The status a `resolveAgent` reply reports, when it reports one.
+ *
+ * `agent/status` fires only on a transition. A client that connects while a
+ * turn is already in flight has missed it, so `session/open` answers with this
+ * snapshot instead of leaving the agent looking idle for the whole turn.
+ */
+function agentStatusOf(resolved) {
+  if (resolved === null || typeof resolved !== "object") return undefined;
+  const agent = resolved.agent;
+  if (agent === null || typeof agent !== "object") return undefined;
+  return typeof agent.status === "string" ? agent.status : undefined;
 }
 
 /**
@@ -426,6 +441,18 @@ class Connection {
       }
       case METHODS.open:
         return await this.#open(controller, params);
+      case METHODS.status: {
+        // Read-only redraw of the running bit. `api-session/status` only fires
+        // on a transition, so a client that subscribes mid-turn has to ask once
+        // to learn the state it missed. `liveAgent` answers from memory and
+        // never resumes: a status read must not open a session.
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+        if (sessionId === undefined) return { status: "unknown" };
+        const live = typeof controller.liveAgent === "function" ? controller.liveAgent(sessionId) : undefined;
+        if (live === undefined) return { status: "unknown" };
+        if (live !== null && typeof live === "object" && "error" in live) return { status: "unknown" };
+        return { status: agentStatusOf(live) ?? "unknown" };
+      }
       case METHODS.history:
         return await this.#history(controller, params);
       case METHODS.prompt:

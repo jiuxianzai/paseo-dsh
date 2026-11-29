@@ -130,8 +130,10 @@ async function startHost(t, options = {}) {
     // answers with the agent that `create` just made.
     resolveAgent: async () => {
       resolves += 1;
-      return resolves >= 2 ? { agent: {} } : undefined;
+      return resolves >= 2 ? { agent: { status: options.agentStatus } } : undefined;
     },
+    // Live-only read used by `session/status`; never resumes.
+    liveAgent: () => (options.agentStatus === undefined ? undefined : { agent: { status: options.agentStatus } }),
     create: async ({ sessionId }) => ({ sessionId }),
     follow: async function* () {},
     events: async () => ({ records: options.events ?? [] }),
@@ -350,5 +352,28 @@ test('rewind refuses a seq that is not in the log', async t => {
   const reply = await c.call('session/rewind', { sessionId: 's1', seq: 99 });
   assert.ok(reply.error);
   assert.match(reply.error.message, /not in the session log/);
+  c.socket.destroy();
+});
+
+test('session/status answers the live status a mid-turn open would miss', async t => {
+  const { socketPath, project } = await startHost(t, { agentStatus: 'running' });
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  const reply = await c.call('session/status', { sessionId: 's1' });
+  assert.equal(reply.result.status, 'running');
+  c.socket.destroy();
+});
+
+test('a status transition reaches the client as a frame', async t => {
+  const { socketPath, project, listeners } = await startHost(t);
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  listeners.get('api-session/status')('s1', true);
+  await waitFor(() => c.framesOf('status').length === 1);
+  assert.deepEqual(c.framesOf('status')[0].payload, { sessionId: 's1', status: 'running' });
   c.socket.destroy();
 });

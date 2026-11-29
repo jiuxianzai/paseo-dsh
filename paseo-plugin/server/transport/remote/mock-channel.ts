@@ -15,6 +15,8 @@ export interface MockRemoteOptions {
   capabilities?: Record<string, boolean>;
   /** Slash menu this mock host reports from `session/open`. */
   openCommands?: DshCommand[];
+  /** Status this mock host reports from `session/status`; omitted = unknown. */
+  sessionStatus?: "running" | "idle";
 }
 
 export class MockRemoteChannel implements RemoteChannel {
@@ -65,6 +67,9 @@ export class MockRemoteChannel implements RemoteChannel {
     }
     if (method === REMOTE_METHODS.sessionCurrentSeq) {
       return { seq: 42 } as TResult;
+    }
+    if (method === REMOTE_METHODS.sessionStatus) {
+      return { status: this.#options.sessionStatus ?? "unknown" } as TResult;
     }
     return {} as TResult;
   }

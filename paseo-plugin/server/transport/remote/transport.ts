@@ -130,6 +130,29 @@ export class RemoteTransport implements HarnessTransport {
     this.#unsubscribe ??= this.#channel.subscribe(frame => this.#handle(frame));
     this.#ready = true;
     this.#openedOnce = true;
+    await this.#syncStatus();
+  }
+
+  /**
+   * Ask the host for the session's current status.
+   *
+   * Status frames are pushed on transitions only, so a session that Paseo opens
+   * while DSH is already running it would look idle until that turn ends. This
+   * one read closes the gap; a host that predates the method answers with an
+   * error, which is ignored on purpose.
+   */
+  async #syncStatus(): Promise<void> {
+    try {
+      const result = await this.#channel.request<{ status?: string }>(REMOTE_METHODS.sessionStatus, {
+        sessionId: this.#options.sessionId,
+      });
+      const status = result?.status;
+      if (status === "running" || status === "idle") {
+        this.#options.onStatus({ sessionId: this.#options.sessionId, status });
+      }
+    } catch {
+      /* host without session/status: frames still cover every transition */
+    }
   }
 
   /**
