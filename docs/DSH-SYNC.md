@@ -46,10 +46,14 @@ Paseo 桌面
    ```
    `dsh-paseo-host` 自带 `dsh.bundle.patch`，重启 DSH 桌面端即可加载。
 
-2. **再装 Paseo 侧**（已有用户可跳过）：
-   ```bash
-   paseo plugin add npm:paseo-dsh
-   ```
+2. **再装 Paseo 侧**（已有用户可跳过）。
+
+   > **注意**：本分支的同步能力（remote transport、导入同步、归档联动、运行中状态）
+   > **还没有发到 npm**，npm 上的 `paseo-dsh@0.2.26` 不含这些改动。在发版之前请从源码安装：
+   > ```bash
+   > paseo plugin add /path/to/paseo-dsh/paseo-plugin
+   > ```
+   > 上游发版后再改回 `paseo plugin add npm:paseo-dsh`。
 
 3. **最后选传输方式**，写入 `~/.paseo/paseo-dsh-transport.json`：
    ```json
