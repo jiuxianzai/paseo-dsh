@@ -108,7 +108,7 @@ Paseo 桌面
       syncArchive: true      # Paseo 归档 → DSH 归档
       syncTitle: false       # Paseo 标题写回 DSH（只对 live 会话有效）
       autoCreateWorkspace: true
-      intervalMs: 30000
+      intervalMs: 120000
 ```
 
 ## 使用场景
@@ -131,10 +131,10 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 > 如果 DSH 侧没有挂 `userQuestions` 服务，`hello` 会返回 `question: false`，Paseo 不会
 > 显示卡片，避免「声明了但收不到」的静默挂起。
 
-### 归档（双向）
+### 归档（双向，事件驱动）
 
-- **Paseo → DSH**：在 Paseo 归档会话后，约 30–60 秒内 DSH 侧同步归档（`sync.intervalMs` 30 秒 + agent 文件缓存 TTL 30 秒）。
-- **DSH → Paseo**：在 DSH 归档一个**已导入过**的会话后，Paseo 侧在下一次 import-sync 轮询（最多 120 秒，或文件事件触发）把对应的 agent 归档。只处理本插件导入过的会话，不会按 cwd 猜测。
+- **Paseo → DSH**：Paseo 归档会改写 agent 记录，`dsh-paseo-host` 用 `fs.watch` 监听 `~/.paseo/agents`，去抖 1.5 秒后同步。实测 5–20 秒内 DSH 侧归档；`sync.intervalMs`（默认 2 分钟）只做兜底。
+- **DSH → Paseo**：归档会写 `~/.dsh/storages/workspace.json`，paseo-dsh 监听该文件，去抖 0.6 秒后把对应 Paseo agent 归档，实测 **0.7 秒**。只处理已导入过的会话。
 - **恢复**：默认不自动恢复（`unarchiveFromPaseo` 关闭），避免误伤两边手动归档的会话。
 
 ## 故障排查
@@ -145,7 +145,7 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 | DSH 新会话没出现在 Paseo | `tail -f ~/.paseo/daemon.log \| grep import-sync`；确认 `enabled: true` |
 | 会话堆在一个 workspace 里 | `workspaceMode` 是否为 `per-session`；旧的合并 workspace 不会自动拆分 |
 | 提问卡片不弹 | host hello 的 `question` 是否为 `true`；DSH profile 是否加载了 `dsh-user-questions` |
-| 归档没同步（Paseo → DSH） | `sync.syncArchive` 是否为 `true`；`sync.intervalMs` 默认 30 秒 + 缓存 30 秒，最多等 1 分钟 |
+| 归档没同步（Paseo → DSH） | `sync.syncArchive` 是否为 `true`；靠 `fs.watch` 事件触发，若 watch 失效会退回 `sync.intervalMs`（默认 2 分钟） |
 | 归档没同步（DSH → Paseo） | `import-sync.syncArchive` 是否为 `true`；只对**已导入过**的会话生效；轮询最长 120 秒 |
 | 想退回旧行为 | 删掉 `paseo-dsh-transport.json`，新会话回到 `stdio` |
 

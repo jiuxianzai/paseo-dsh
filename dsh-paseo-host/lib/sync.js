@@ -20,11 +20,11 @@
  *
  * @module dsh-paseo-host
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, watch, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { buildPlan, planIsEmpty } from './plan.js';
 import {
-  dshHome, isDirectory, isUsefulTitle, paseoHome, readDshWorkspaceState, readPaseoAgentsCached, readPaseoWorkspaces,
+  dshHome, invalidatePaseoAgentsCache, isDirectory, isUsefulTitle, paseoHome, readDshWorkspaceState, readPaseoAgentsCached, readPaseoWorkspaces,
 } from './scan.js';
 
 const LOG_MAX_BYTES = 512 * 1024;
@@ -34,7 +34,7 @@ export const SYNC_DEFAULTS = {
   /** Paseo 数据根；空串 = ~/.paseo。 */
   paseoRoot: '',
   /** 轮询间隔；新建会话后最迟这么久进入工作区。 */
-  intervalMs: 30000,
+  intervalMs: 120000,
   /** 首次扫描延迟，给 workspace registry / sessionPersistence 留启动时间。 */
   initialDelayMs: 4000,
   /** 是否补工作区归属（desktop profile 用）。 */
@@ -465,8 +465,15 @@ export function startLiveStatusRelay(ctx, options) {
 export function startSyncLoop(ctx, options, memo) {
   let stopped = false;
   let running = false;
+  let pendingRun = false;
   const run = () => {
-    if (stopped || running) return;
+    if (stopped) return;
+    // An event that lands mid-pass must not be dropped: the fallback interval
+    // is minutes away, so queue one more pass for right after this one.
+    if (running) {
+      pendingRun = true;
+      return;
+    }
     running = true;
     void tick(ctx, options, memo)
       .catch(error => {
@@ -475,8 +482,38 @@ export function startSyncLoop(ctx, options, memo) {
       })
       .finally(() => {
         running = false;
+        if (pendingRun && !stopped) {
+          pendingRun = false;
+          run();
+        }
       });
   };
+  // Event-driven: an archive or unarchive rewrites the agent record, and a new
+  // agent appears as a new JSON file. Watching the tree turns the old 30s poll
+  // into a sub-second reaction; the interval below stays as a fallback for
+  // missed events (watch limits, plugin reload).
+  const paseoRoot = paseoHome(options.paseoRoot);
+  let watcher;
+  let watchTimer;
+  try {
+    watcher = watch(join(paseoRoot, 'agents'), { recursive: true }, (_event, filename) => {
+      if (filename === null || !String(filename).endsWith('.json')) return;
+      if (watchTimer !== undefined) clearTimeout(watchTimer);
+      watchTimer = setTimeout(() => {
+        watchTimer = undefined;
+        invalidatePaseoAgentsCache();
+        run();
+      }, 1500);
+      watchTimer.unref?.();
+    });
+    watcher.on('error', () => {
+      watcher?.close();
+      watcher = undefined;
+    });
+  } catch {
+    watcher = undefined; // the poll fallback still covers it
+  }
+
   // A sub-5s loop would re-scan every session file on each tick; treat anything
   // below that as a misconfiguration and clamp up.
   const interval = Math.max(5000, Number(options.intervalMs) || SYNC_DEFAULTS.intervalMs);
@@ -496,5 +533,8 @@ export function startSyncLoop(ctx, options, memo) {
     stopped = true;
     clearTimeout(first);
     clearInterval(timer);
+    if (watchTimer !== undefined) clearTimeout(watchTimer);
+    watcher?.close();
+    watcher = undefined;
   };
 }

@@ -198,7 +198,7 @@ let agentsCache = { root: '', at: 0, value: null };
  * cheap but happens in every paseo session process, so a short TTL keeps N
  * concurrent sessions from each re-reading the tree every tick.
  */
-export function readPaseoAgentsCached(root, ttlMs = 30000) {
+export function readPaseoAgentsCached(root, ttlMs = 5000) {
   const now = Date.now();
   if (agentsCache.value !== null && agentsCache.root === root && now - agentsCache.at < ttlMs) {
     return agentsCache.value;
@@ -206,4 +206,9 @@ export function readPaseoAgentsCached(root, ttlMs = 30000) {
   const value = readPaseoAgents(root);
   agentsCache = { root, at: now, value };
   return value;
+}
+
+/** Force the next read to hit disk; a filesystem event proves the cache is stale. */
+export function invalidatePaseoAgentsCache() {
+  agentsCache = { root: '', at: 0, value: null };
 }

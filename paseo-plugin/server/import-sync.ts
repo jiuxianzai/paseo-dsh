@@ -322,22 +322,20 @@ export function resolvePaseoCli(explicit?: string): string | null {
  */
 async function mirrorArchivedSessions(input: {
   archived: Set<string>;
-  state: ImportSyncState;
   paseoHome: string;
   importer?: () => Promise<DaemonImporter | null>;
   log: (line: string) => void;
 }): Promise<void> {
   const agents = readPaseoAgentStates(input.paseoHome);
   const pending: Array<{ sessionId: string; agentId: string }> = [];
-  for (const [sessionId, entry] of Object.entries(input.state.sessions)) {
+  for (const [sessionId, agent] of agents) {
     if (!input.archived.has(sessionId)) continue;
-    if (entry.agentId === undefined) continue;
-    const agent = agents.get(sessionId);
     // Already archived (by the user or an earlier pass): nothing to do.
-    if (agent !== undefined && agent.archivedAt !== undefined) continue;
-    pending.push({ sessionId, agentId: entry.agentId });
+    if (agent.archivedAt !== undefined) continue;
+    pending.push({ sessionId, agentId: agent.agentId });
   }
   if (pending.length === 0) return;
+  input.log(`archive mirror: ${pending.length} to archive`);
 
   const factory =
     input.importer ??
@@ -478,7 +476,6 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
       if (config.syncArchive) {
         await mirrorArchivedSessions({
           archived,
-          state,
           paseoHome,
           ...(options.importer === undefined ? {} : { importer: options.importer }),
           log,
@@ -590,9 +587,47 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
   // is a signal only: the pass still asks the host for the authoritative list.
   // Polling remains as the fallback for a missed event (watch limits, host
   // restart, plugin reload), so `pollMs` can be coarse.
+  /**
+   * Archive-only pass, driven by `storages/workspace.json`: an archive should
+   * not pay for a full session listing.
+   */
+  let archiveRunning = false;
+  const archivePass = async (): Promise<void> => {
+    if (archiveRunning || stopped) return;
+    archiveRunning = true;
+    try {
+      const config = readConfig(configPath);
+      if (!config.enabled || !config.syncArchive) return;
+      await mirrorArchivedSessions({
+        // Bypass the scan cache: this run exists because the file just changed.
+        archived: readArchivedSessionIdsUncached(dshHome),
+        paseoHome,
+        ...(options.importer === undefined ? {} : { importer: options.importer }),
+        log,
+      });
+    } catch (error) {
+      log(`archive pass failed: ${messageOf(error)}`);
+    } finally {
+      archiveRunning = false;
+    }
+  };
+
   let watcher: ReturnType<typeof watch> | undefined;
+  let archiveWatcher: ReturnType<typeof watch> | undefined;
+  let archiveTimer: ReturnType<typeof setTimeout> | undefined;
   let pending: ReturnType<typeof setTimeout> | undefined;
   let lastPassAt = 0;
+
+  const archiveTrigger = (): void => {
+    if (stopped || options.watch === false) return;
+    log("archive event");
+    if (archiveTimer !== undefined) clearTimeout(archiveTimer);
+    archiveTimer = setTimeout(() => {
+      archiveTimer = undefined;
+      void archivePass();
+    }, 600);
+    archiveTimer.unref?.();
+  };
 
   const trigger = (): void => {
     if (stopped || options.watch === false) return;
@@ -607,18 +642,34 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
   };
 
   startWatcher = (): void => {
-    if (options.watch === false || watcher !== undefined) return;
-    try {
-      watcher = watch(join(dshHome, "sessions"), { recursive: true }, (_event, filename) => {
-        // Every committed event lands in a session log; anything else is noise.
-        if (filename === null || String(filename).includes("session.")) trigger();
-      });
-      watcher.on("error", () => {
-        watcher?.close();
-        watcher = undefined;
-      });
-    } catch {
-      watcher = undefined; // the poll fallback still covers it
+    if (options.watch === false) return;
+    if (watcher === undefined) {
+      try {
+        watcher = watch(join(dshHome, "sessions"), { recursive: true }, (_event, filename) => {
+          // Every committed event lands in a session log; anything else is noise.
+          if (filename === null || String(filename).includes("session.")) trigger();
+        });
+        watcher.on("error", () => {
+          watcher?.close();
+          watcher = undefined;
+        });
+      } catch {
+        watcher = undefined; // the poll fallback still covers it
+      }
+    }
+    if (archiveWatcher === undefined) {
+      try {
+        archiveWatcher = watch(join(dshHome, "storages"), (_event, filename) => {
+          // Archiving rewrites the registry; other storage files are not ours.
+          if (filename === null || String(filename).includes("workspace.json")) archiveTrigger();
+        });
+        archiveWatcher.on("error", () => {
+          archiveWatcher?.close();
+          archiveWatcher = undefined;
+        });
+      } catch {
+        archiveWatcher = undefined; // the poll fallback still covers it
+      }
     }
   };
 
@@ -630,8 +681,11 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
       stopped = true;
       if (timer !== undefined) clearTimeout(timer);
       if (pending !== undefined) clearTimeout(pending);
+      if (archiveTimer !== undefined) clearTimeout(archiveTimer);
       watcher?.close();
       watcher = undefined;
+      archiveWatcher?.close();
+      archiveWatcher = undefined;
     },
     runOnce: async () => {
       lastPassAt = Date.now();
