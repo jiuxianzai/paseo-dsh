@@ -46,7 +46,8 @@ Paseo 里看到的「工作区 + 会话」原本只有一个来源：在 Paseo �
   "includeArchived": false,
   "includeSubagents": false,
   "includeBlank": false,
-  "runningFirst": true
+  "runningFirst": true,
+  "syncArchive": true
 }
 ```
 
@@ -61,6 +62,7 @@ Paseo 里看到的「工作区 + 会话」原本只有一个来源：在 Paseo �
 | `includeSubagents` | `false` | 是否也导入子会话（subagent） |
 | `includeBlank` | `false` | 是否也导入空白会话 |
 | `runningFirst` | `true` | 正在运行的会话排在前面优先导入 |
+| `syncArchive` | `true` | DSH 归档一个已导入的会话时，把对应 Paseo agent 也归档（反向由 `dsh-paseo-host` 的 sync 负责） |
 
 配置在每轮开始时重新读取，改完不用重启 Paseo。
 

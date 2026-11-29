@@ -37,6 +37,8 @@ export interface DaemonImporter {
   importIntoOwnWorkspace(target: ImportTarget): Promise<ImportedAgent>;
   /** Let the daemon pick the workspace that owns the cwd (shared mode). */
   importIntoSharedWorkspace(target: ImportTarget): Promise<ImportedAgent>;
+  /** Archive one agent the daemon already owns (DSH → Paseo archive mirror). */
+  archiveAgent(agentId: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -170,6 +172,9 @@ export async function connectDaemonImporter(
     },
     importIntoSharedWorkspace(target: ImportTarget): Promise<ImportedAgent> {
       return importInto(target);
+    },
+    async archiveAgent(agentId: string): Promise<void> {
+      await client.archiveAgent(agentId);
     },
     async close(): Promise<void> {
       await client.close().catch(() => {});

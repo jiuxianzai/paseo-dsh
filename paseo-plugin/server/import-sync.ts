@@ -165,9 +165,71 @@ function readImportedSessionIdsUncached(home: string): Set<string> {
   return out;
 }
 
+function sessionIdOfAgent(record: Record<string, unknown>): string | undefined {
+  const persistence = record.persistence;
+  if (persistence === null || typeof persistence !== "object") return undefined;
+  const metadata = (persistence as { metadata?: unknown }).metadata;
+  if (metadata === null || typeof metadata !== "object") return undefined;
+  const plugin = (metadata as { pluginProviderPersistence?: unknown }).pluginProviderPersistence;
+  if (plugin === null || typeof plugin !== "object") return undefined;
+  const data = (plugin as { data?: unknown }).data;
+  if (data === null || typeof data !== "object") return undefined;
+  const sessionId = (data as { sessionId?: unknown }).sessionId;
+  return typeof sessionId === "string" && sessionId !== "" ? sessionId : undefined;
+}
+
+/** One agent Paseo owns for a DSH session. */
+export interface PaseoAgentState {
+  agentId: string;
+  archivedAt?: string;
+}
+
+/**
+ * Agent id and archive flag per DSH session, read straight from the agent
+ * records. The ledger knows the agent id it imported, but only the record knows
+ * whether the user has already archived it.
+ */
+export function readPaseoAgentStates(
+  home = join(homedir(), ".paseo"),
+): Map<string, PaseoAgentState> {
+  const out = new Map<string, PaseoAgentState>();
+  const root = join(home, "agents");
+  let buckets: string[];
+  try {
+    buckets = readdirSync(root);
+  } catch {
+    return out;
+  }
+  for (const bucket of buckets) {
+    const dir = join(root, bucket);
+    let files: string[];
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+      files = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const agent = readJsonFile(join(dir, file));
+      if (agent === null || typeof agent !== "object") continue;
+      const record = agent as Record<string, unknown>;
+      if (record.provider !== PROVIDER_ID) continue;
+      const agentId = typeof record.id === "string" ? record.id : undefined;
+      if (agentId === undefined || agentId === "") continue;
+      const sessionId = sessionIdOfAgent(record);
+      if (sessionId === undefined) continue;
+      out.set(sessionId, {
+        agentId,
+        ...(typeof record.archivedAt === "string" ? { archivedAt: record.archivedAt } : {}),
+      });
+    }
+  }
+  return out;
+}
+
 /** Archived DSH session ids, read from the host's own registry. */
-function readArchivedSessionIds(dshHome: string): Set<string> {
-  return cachedScan(`archived:${dshHome}`, () => readArchivedSessionIdsUncached(dshHome));
+function readArchivedSessionIds(dshHome: string): Set<string> {  return cachedScan(`archived:${dshHome}`, () => readArchivedSessionIdsUncached(dshHome));
 }
 
 function readArchivedSessionIdsUncached(dshHome: string): Set<string> {
@@ -244,6 +306,56 @@ export function resolvePaseoCli(explicit?: string): string | null {
     if (existsSync(path)) return path;
   }
   return null;
+}
+
+/**
+ * DSH → Paseo archive mirror.
+ *
+ * The ledger records every session this plugin imported together with the agent
+ * id it created. When the same session shows up in DSH's archived set, the
+ * matching Paseo agent should leave the sidebar too — otherwise the two sides
+ * disagree about what is still live.
+ *
+ * Only sessions this plugin imported are touched: an arbitrary archived DSH
+ * session has no Paseo agent, and matching by cwd would hit agents the user
+ * created on the Paseo side.
+ */
+async function mirrorArchivedSessions(input: {
+  archived: Set<string>;
+  state: ImportSyncState;
+  paseoHome: string;
+  importer?: () => Promise<DaemonImporter | null>;
+  log: (line: string) => void;
+}): Promise<void> {
+  const agents = readPaseoAgentStates(input.paseoHome);
+  const pending: Array<{ sessionId: string; agentId: string }> = [];
+  for (const [sessionId, entry] of Object.entries(input.state.sessions)) {
+    if (!input.archived.has(sessionId)) continue;
+    if (entry.agentId === undefined) continue;
+    const agent = agents.get(sessionId);
+    // Already archived (by the user or an earlier pass): nothing to do.
+    if (agent !== undefined && agent.archivedAt !== undefined) continue;
+    pending.push({ sessionId, agentId: entry.agentId });
+  }
+  if (pending.length === 0) return;
+
+  const factory =
+    input.importer ??
+    (() => connectDaemonImporter({ paseoHome: input.paseoHome, log: input.log }));
+  const importer = await factory();
+  if (importer === null) return;
+  try {
+    for (const item of pending) {
+      try {
+        await importer.archiveAgent(item.agentId);
+        input.log(`archive mirrored ${item.sessionId} -> ${item.agentId}`);
+      } catch (error) {
+        input.log(`archive mirror failed ${item.sessionId}: ${messageOf(error)}`);
+      }
+    }
+  } finally {
+    await importer.close();
+  }
 }
 
 export interface ImportSyncOptions {
@@ -360,6 +472,18 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
       const archived = readArchivedSessionIds(dshHome);
       const imported = readImportedSessionIds(paseoHome);
       const state = readState(statePath);
+
+      // Mirror DSH archives before the import pass: this writes to the Paseo
+      // daemon, so it does not need the DSH host to be reachable.
+      if (config.syncArchive) {
+        await mirrorArchivedSessions({
+          archived,
+          state,
+          paseoHome,
+          ...(options.importer === undefined ? {} : { importer: options.importer }),
+          log,
+        });
+      }
 
       const channel = createChannel(socketPath);
       let rows: unknown[];

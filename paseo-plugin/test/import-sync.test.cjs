@@ -382,3 +382,116 @@ test("a disabled config does nothing", async () => {  const paseoHome = fs.mkdte
     fs.rmSync(paseoHome, { recursive: true, force: true });
   }
 });
+
+function writeArchiveFixture(paseoHome, dshHome, overrides = {}) {
+  const bucket = path.join(paseoHome, "agents", "proj");
+  fs.mkdirSync(bucket, { recursive: true });
+  fs.writeFileSync(
+    path.join(bucket, "agent-x.json"),
+    JSON.stringify({
+      id: "agent-x",
+      provider: "deepseek-harness-native",
+      cwd: "/tmp/project",
+      ...(overrides.agentArchivedAt === undefined ? {} : { archivedAt: overrides.agentArchivedAt }),
+      persistence: {
+        metadata: {
+          pluginProviderPersistence: { version: 1, data: { sessionId: "s1" } },
+        },
+      },
+    }),
+  );
+  fs.mkdirSync(path.join(dshHome, "storages"), { recursive: true });
+  fs.writeFileSync(
+    path.join(dshHome, "storages", "workspace.json"),
+    JSON.stringify({
+      global: { archivedSessionIds: overrides.dshArchived ?? ["s1"] },
+      tables: { workspaces: {} },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(paseoHome, "paseo-dsh-import-sync-state.json"),
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        s1: { updatedAt: 1, importedAt: 1, agentId: "agent-x" },
+      },
+    }),
+  );
+  fs.writeFileSync(
+    path.join(paseoHome, "paseo-dsh-import-sync.json"),
+    JSON.stringify({ enabled: true, syncArchive: true, ...(overrides.config ?? {}) }),
+  );
+}
+
+function archiveRuntime(paseoHome, dshHome, archived) {
+  return sync.startImportSync({
+    paseoHome,
+    dshHome,
+    socketPath: "/tmp/does-not-matter.sock",
+    watch: false,
+    immediate: true,
+    createChannel: () => ({
+      connect: async () => {},
+      request: async () => ({ items: [] }),
+      subscribe: () => () => {},
+      disconnect: () => {},
+      close: () => {},
+    }),
+    importer: async () => ({
+      importIntoOwnWorkspace: async () => ({ agentId: "agent-x" }),
+      importIntoSharedWorkspace: async () => ({ agentId: "agent-x" }),
+      archiveAgent: async (id) => {
+        archived.push(id);
+      },
+      close: async () => {},
+    }),
+  });
+}
+
+test("a DSH archive is mirrored onto the imported Paseo agent", async () => {
+  const paseoHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-archive-mirror-"));
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-archive-dsh-"));
+  try {
+    writeArchiveFixture(paseoHome, dshHome);
+    const archived = [];
+    const runtime = archiveRuntime(paseoHome, dshHome, archived);
+    await runtime.runOnce();
+    assert.deepEqual(archived, ["agent-x"]);
+    runtime.stop();
+  } finally {
+    fs.rmSync(paseoHome, { recursive: true, force: true });
+    fs.rmSync(dshHome, { recursive: true, force: true });
+  }
+});
+
+test("an agent already archived in Paseo is not archived again", async () => {
+  const paseoHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-archive-skip-"));
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-archive-skip-dsh-"));
+  try {
+    writeArchiveFixture(paseoHome, dshHome, { agentArchivedAt: "2026-11-28T00:00:00.000Z" });
+    const archived = [];
+    const runtime = archiveRuntime(paseoHome, dshHome, archived);
+    await runtime.runOnce();
+    assert.deepEqual(archived, []);
+    runtime.stop();
+  } finally {
+    fs.rmSync(paseoHome, { recursive: true, force: true });
+    fs.rmSync(dshHome, { recursive: true, force: true });
+  }
+});
+
+test("a session that is not archived in DSH is left alone", async () => {
+  const paseoHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-archive-none-"));
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-archive-none-dsh-"));
+  try {
+    writeArchiveFixture(paseoHome, dshHome, { dshArchived: [] });
+    const archived = [];
+    const runtime = archiveRuntime(paseoHome, dshHome, archived);
+    await runtime.runOnce();
+    assert.deepEqual(archived, []);
+    runtime.stop();
+  } finally {
+    fs.rmSync(paseoHome, { recursive: true, force: true });
+    fs.rmSync(dshHome, { recursive: true, force: true });
+  }
+});

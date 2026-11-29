@@ -42,6 +42,12 @@ export interface ImportSyncConfig {
   includeBlank: boolean;
   /** Run a session that is executing right now before older idle ones. */
   runningFirst: boolean;
+  /**
+   * Mirror a DSH archive back into Paseo: when a session that was imported here
+   * gets archived on the DSH side, archive the matching Paseo agent too. The
+   * reverse direction (Paseo -> DSH) is handled by `dsh-paseo-host`'s sync.
+   */
+  syncArchive: boolean;
 }
 
 export const IMPORT_SYNC_DEFAULTS: Readonly<ImportSyncConfig> = Object.freeze({
@@ -54,6 +60,7 @@ export const IMPORT_SYNC_DEFAULTS: Readonly<ImportSyncConfig> = Object.freeze({
   includeSubagents: false,
   includeBlank: false,
   runningFirst: true,
+  syncArchive: true,
 });
 
 /**
@@ -171,5 +178,6 @@ export function normalizeImportSyncConfig(raw: unknown): ImportSyncConfig {
     includeSubagents: flag("includeSubagents", IMPORT_SYNC_DEFAULTS.includeSubagents),
     includeBlank: flag("includeBlank", IMPORT_SYNC_DEFAULTS.includeBlank),
     runningFirst: flag("runningFirst", IMPORT_SYNC_DEFAULTS.runningFirst),
+    syncArchive: flag("syncArchive", IMPORT_SYNC_DEFAULTS.syncArchive),
   };
 }

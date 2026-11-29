@@ -87,6 +87,7 @@ Paseo 桌面
 | `includeSubagents` | `false` | 是否导入子 agent 会话 |
 | `includeBlank` | `false` | 是否导入还没发过消息的空白会话 |
 | `runningFirst` | `true` | 正在跑的会话优先 |
+| `syncArchive` | `true` | DSH 归档已导入会话时，把对应 Paseo agent 也归档 |
 
 ### DSH 侧（`dsh-paseo-host`）
 
@@ -130,10 +131,11 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 > 如果 DSH 侧没有挂 `userQuestions` 服务，`hello` 会返回 `question: false`，Paseo 不会
 > 显示卡片，避免「声明了但收不到」的静默挂起。
 
-### 归档
+### 归档（双向）
 
-在 Paseo 归档会话，约 30 秒内 DSH 侧同步归档（`sync.intervalMs`）。反过来，DSH 归档
-不会自动恢复 Paseo 的（`unarchiveFromPaseo` 默认关闭，避免误伤）。
+- **Paseo → DSH**：在 Paseo 归档会话后，约 30–60 秒内 DSH 侧同步归档（`sync.intervalMs` 30 秒 + agent 文件缓存 TTL 30 秒）。
+- **DSH → Paseo**：在 DSH 归档一个**已导入过**的会话后，Paseo 侧在下一次 import-sync 轮询（最多 120 秒，或文件事件触发）把对应的 agent 归档。只处理本插件导入过的会话，不会按 cwd 猜测。
+- **恢复**：默认不自动恢复（`unarchiveFromPaseo` 关闭），避免误伤两边手动归档的会话。
 
 ## 故障排查
 
@@ -143,7 +145,8 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 | DSH 新会话没出现在 Paseo | `tail -f ~/.paseo/daemon.log \| grep import-sync`；确认 `enabled: true` |
 | 会话堆在一个 workspace 里 | `workspaceMode` 是否为 `per-session`；旧的合并 workspace 不会自动拆分 |
 | 提问卡片不弹 | host hello 的 `question` 是否为 `true`；DSH profile 是否加载了 `dsh-user-questions` |
-| 归档没同步 | `sync.syncArchive` 是否为 `true`；`sync.intervalMs` 默认 30 秒，等一下 |
+| 归档没同步（Paseo → DSH） | `sync.syncArchive` 是否为 `true`；`sync.intervalMs` 默认 30 秒 + 缓存 30 秒，最多等 1 分钟 |
+| 归档没同步（DSH → Paseo） | `import-sync.syncArchive` 是否为 `true`；只对**已导入过**的会话生效；轮询最长 120 秒 |
 | 想退回旧行为 | 删掉 `paseo-dsh-transport.json`，新会话回到 `stdio` |
 
 ## 已知边界
@@ -153,6 +156,7 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 3. **per-session 模式会让侧边栏变长**：每个导入会话一个 workspace；想合并就把 `workspaceMode` 改成 `shared`。
 4. **历史会话不迁移**：早期导入的会话仍在旧 workspace 里，要拆只能删 agent 后重新导入（agent id 会变）。
 5. **非 macOS 的递归 watch 不可用**：Linux 上退回 120 秒兜底轮询，功能不损，只是慢一点。
+6. **DSH → Paseo 的归档只对已导入会话生效**：DSH 里归档一个从未导入到 Paseo 的会话不会产生任何操作；恢复默认关闭。
 
 ## 验证
 
