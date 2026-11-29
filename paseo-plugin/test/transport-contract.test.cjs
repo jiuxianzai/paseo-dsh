@@ -65,6 +65,7 @@ test('remote start negotiates hello then opens the session', async () => {
   const channel = new MockRemoteChannel();
   const transport = createTransport('remote', value, { channel });
   await transport.start();
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(
     channel.requests.map(entry => entry.method),
     [REMOTE_METHODS.hello, REMOTE_METHODS.sessionOpen, REMOTE_METHODS.sessionStatus],
@@ -265,9 +266,11 @@ test('remote asks for the current status so a mid-turn open is not idle', async 
   const channel = new MockRemoteChannel({ sessionStatus: 'running' });
   const transport = createTransport('remote', value, { channel });
   await transport.start();
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(calls.filter(entry => entry[0] === 'status').map(entry => entry[1]), [
     { sessionId: 's1', status: 'running' },
   ]);
+  transport.kill();
 });
 
 test('remote ignores a host that cannot report status', async () => {
@@ -275,5 +278,7 @@ test('remote ignores a host that cannot report status', async () => {
   const channel = new MockRemoteChannel();
   const transport = createTransport('remote', value, { channel });
   await transport.start();
+  await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(calls.filter(entry => entry[0] === 'status').length, 0);
+  transport.kill();
 });

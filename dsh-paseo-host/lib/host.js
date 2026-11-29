@@ -444,14 +444,20 @@ class Connection {
       case METHODS.status: {
         // Read-only redraw of the running bit. `api-session/status` only fires
         // on a transition, so a client that subscribes mid-turn has to ask once
-        // to learn the state it missed. `liveAgent` answers from memory and
-        // never resumes: a status read must not open a session.
-        const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+        // to learn the state it missed.
+        //
+        // The read is pinned to the session this connection opened: that session
+        // is live by construction (the caller just opened it), so `resolveAgent`
+        // is a memory read here and never resumes a stray session id.
+        const sessionId = this.#sessionId;
         if (sessionId === undefined) return { status: "unknown" };
-        const live = typeof controller.liveAgent === "function" ? controller.liveAgent(sessionId) : undefined;
-        if (live === undefined) return { status: "unknown" };
-        if (live !== null && typeof live === "object" && "error" in live) return { status: "unknown" };
-        return { status: agentStatusOf(live) ?? "unknown" };
+        const resolved = await controller.resolveAgent(sessionId);
+        const status =
+          resolved !== null && typeof resolved === "object" && "error" in resolved
+            ? "unknown"
+            : (agentStatusOf(resolved) ?? "unknown");
+        trace(`status ${sessionId}: ${status}`);
+        return { status };
       }
       case METHODS.history:
         return await this.#history(controller, params);

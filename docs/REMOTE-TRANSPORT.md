@@ -159,7 +159,7 @@ export const REMOTE_PROTOCOL_VERSION = 1;
 | `session/approval` | 回填审批卡片（`requestId` + `{ behavior: allow\|deny }`） |
 | `session/rewind` | 回退：fork 到指定 seq 之前的持久前缀，返回新 sessionId |
 | `session/current-seq` | 当前事件 seq，用于给用户消息附加回退 token |
-| `session/status` | 当前 running/idle 快照：`status` 帧只在状态变化时推，连接发生在 turn 中途时要靠它补一次 |
+| `session/status` | 当前 running/idle 快照：`status` 帧只在状态变化时推，连接发生在 turn 中途时要靠它补一次（打开后读两次：注册前一次、注册后强制再发一次） |
 | `session/command` | 斜杠命令（**未实现**：会让 `runCommand` 抛 `UNSUPPORTED_CAPABILITY`） |
 
 斜杠菜单里的 skill **不单独走 RPC**：`session/open` 的回包带 `commands`，装的是本会话可见的

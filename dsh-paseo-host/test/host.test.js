@@ -132,8 +132,6 @@ async function startHost(t, options = {}) {
       resolves += 1;
       return resolves >= 2 ? { agent: { status: options.agentStatus } } : undefined;
     },
-    // Live-only read used by `session/status`; never resumes.
-    liveAgent: () => (options.agentStatus === undefined ? undefined : { agent: { status: options.agentStatus } }),
     create: async ({ sessionId }) => ({ sessionId }),
     follow: async function* () {},
     events: async () => ({ records: options.events ?? [] }),

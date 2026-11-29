@@ -29,6 +29,23 @@ import {
 } from "./protocol";
 
 /**
+ * When to read the status snapshot after a session opens.
+ *
+ * The first read is immediate, but on the import path the daemon is still
+ * registering the session it just opened, so the event that read produces has
+ * no agent to land on. The second read lands after registration.
+ */
+const STATUS_SYNC_DELAYS_MS: readonly number[] = [0, 1200];
+
+/**
+ * The read that lands after registration re-sends its answer even when nothing
+ * changed. The first read runs while the daemon is still registering the agent
+ * it just imported, so its `turn started` has nowhere to land; deduplicating
+ * that away would leave the agent idle for the whole turn.
+ */
+const STATUS_SYNC_FORCE_AT_MS = 1200;
+
+/**
  * Baseline before `hello` answers. These are what a host that predates the
  * `capabilities` field is assumed to support — deliberately conservative:
  * advertising a bit the host cannot round-trip is worse than hiding the
@@ -62,6 +79,10 @@ export class RemoteTransport implements HarnessTransport {
   #openedOnce = false;
   /** Slash-menu entries the host reported with the last successful open. */
   #commands: DshCommand[] = [];
+  /** Pending snapshot reads, cleared on shutdown. */
+  #statusTimers: Array<ReturnType<typeof setTimeout>> = [];
+  /** Last status handed to the session, so the snapshot and the frame do not both fire. */
+  #lastStatus: "running" | "idle" | undefined;
   #closed = false;
 
   constructor(options: HarnessTransportOptions, channel: RemoteChannel) {
@@ -130,29 +151,56 @@ export class RemoteTransport implements HarnessTransport {
     this.#unsubscribe ??= this.#channel.subscribe(frame => this.#handle(frame));
     this.#ready = true;
     this.#openedOnce = true;
-    await this.#syncStatus();
+    this.#scheduleStatusSync();
   }
 
   /**
-   * Ask the host for the session's current status.
+   * Ask the host for the session's current status, twice.
    *
    * Status frames are pushed on transitions only, so a session that Paseo opens
-   * while DSH is already running it would look idle until that turn ends. This
-   * one read closes the gap; a host that predates the method answers with an
-   * error, which is ignored on purpose.
+   * while DSH is already running it would look idle until that turn ends. The
+   * first read can land before the daemon finished registering the session it
+   * just opened (the import path hands the snapshot over mid-registration, where
+   * the turn event has no agent to land on yet), so the read repeats once after
+   * registration has settled. Both are plain reads; a host that predates the
+   * method answers with an error, which is ignored on purpose.
    */
-  async #syncStatus(): Promise<void> {
+  #scheduleStatusSync(): void {
+    for (const delay of STATUS_SYNC_DELAYS_MS) {
+      const timer = setTimeout(() => {
+        void this.#syncStatus(delay === STATUS_SYNC_FORCE_AT_MS);
+      }, delay);
+      this.#statusTimers.push(timer);
+    }
+  }
+
+  async #syncStatus(force = false): Promise<void> {
     try {
       const result = await this.#channel.request<{ status?: string }>(REMOTE_METHODS.sessionStatus, {
         sessionId: this.#options.sessionId,
       });
       const status = result?.status;
       if (status === "running" || status === "idle") {
-        this.#options.onStatus({ sessionId: this.#options.sessionId, status });
+        this.#applyStatus(status, force);
+        this.#options.onLog(`[remote] status snapshot: ${status}${force ? " (forced)" : ""}`);
+      } else {
+        this.#options.onLog(`[remote] status snapshot: ${status ?? "none"}`);
       }
     } catch {
       /* host without session/status: frames still cover every transition */
     }
+  }
+
+  /**
+   * Forward a status the host reported, at most once per value.
+   *
+   * The snapshot and the transition frame can both arrive for the same change;
+   * a duplicate `turn started` would open a second turn in the daemon.
+   */
+  #applyStatus(status: "running" | "idle", force = false): void {
+    if (!force && this.#lastStatus === status) return;
+    this.#lastStatus = status;
+    this.#options.onStatus({ sessionId: this.#options.sessionId, status });
   }
 
   /**
@@ -194,9 +242,11 @@ export class RemoteTransport implements HarnessTransport {
       case "event":
         this.#options.onEvent(frame.payload);
         return;
-      case "status":
-        this.#options.onStatus(frame.payload);
+      case "status": {
+        const status = frame.payload.status === "running" ? "running" : "idle";
+        this.#applyStatus(status);
         return;
+      }
       case "child":
         this.#options.onChild?.(frame.payload);
         return;
@@ -243,6 +293,11 @@ export class RemoteTransport implements HarnessTransport {
 
   #unsupported(capability: keyof HarnessCapabilities): never {
     throw new UnsupportedTransportCapabilityError(capability, this.kind);
+  }
+
+  #clearStatusTimers(): void {
+    for (const timer of this.#statusTimers) clearTimeout(timer);
+    this.#statusTimers = [];
   }
 
   async history(): Promise<Array<{ type: string; seq?: number; time?: number; data: unknown }>> {
@@ -315,6 +370,7 @@ export class RemoteTransport implements HarnessTransport {
   async shutdown(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#clearStatusTimers();
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
     try {
@@ -327,6 +383,7 @@ export class RemoteTransport implements HarnessTransport {
 
   kill(): void {
     this.#closed = true;
+    this.#clearStatusTimers();
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
     this.#channel.close();
