@@ -38,6 +38,8 @@ const METHODS = {
   workspaces: "workspace/list",
   answer: "session/answer",
   approval: "session/approval",
+  rewind: "session/rewind",
+  currentSeq: "session/current-seq",
 };
 
 export const HOST_DEFAULTS = {
@@ -118,6 +120,26 @@ function errorOf(error) {
     ? error.code
     : "INTERNAL";
   return { code, message };
+}
+
+/** One page big enough to cover a normal session's log for a rewind boundary. */
+const REWIND_EVENT_LIMIT = 5000;
+
+/** Inclusive boundary before the turn that owns `seq`, mirroring the stdio bridge. */
+function rewindBoundaryOf(events, seq) {
+  const at = events.findIndex(event => event?.seq === seq);
+  if (at < 0) throw new Error(`rewind seq ${seq} is not in the session log`);
+  let boundary = seq;
+  for (let i = at; i >= 0; i -= 1) {
+    const event = events[i];
+    if (event === undefined) break;
+    if (event.type === "turn/start") {
+      boundary = event.seq - 1;
+      break;
+    }
+    if (event.type === "turn/end") break;
+  }
+  return boundary;
 }
 
 
@@ -397,6 +419,8 @@ class Connection {
             steering: true,
             images: false,
             commands: true,
+            // Rewinding forks the durable prefix through the session controller.
+            rewind: true,
           },
         };
       }
@@ -464,6 +488,10 @@ class Connection {
         this.settle(requestId, "approval", behavior);
         return {};
       }
+      case METHODS.rewind:
+        return await this.#rewind(controller, params);
+      case METHODS.currentSeq:
+        return await this.#currentSeq(controller, params);
       default:
         throw Object.assign(new Error(`unknown method: ${method}`), { code: "UNSUPPORTED_CAPABILITY" });
     }
@@ -615,7 +643,17 @@ class Connection {
       mode: params.delivery === "steer" ? "steer" : "queue",
       content,
     }, new AbortController().signal);
-    return { disposition: "started" };
+    // The durable boundary lets Paseo attach a rewind token to this message.
+    // A missing seq only costs that token, never the prompt.
+    let seq;
+    try {
+      const events = await this.#readEvents(controller, sessionId);
+      const last = events.length > 0 ? events[events.length - 1] : undefined;
+      if (typeof last?.seq === "number") seq = last.seq;
+    } catch {
+      /* rewind stays unavailable for this message */
+    }
+    return { disposition: "started", ...(seq === undefined ? {} : { seq }) };
   }
 
   async #cancel(controller, params) {
@@ -623,6 +661,55 @@ class Connection {
     if (sessionId === undefined) throw new Error("session/cancel requires an open session");
     await controller.cancel({ sessionId });
     return {};
+  }
+
+  /** Read the stored log for one session, oldest first. */
+  async #readEvents(controller, sessionId) {
+    const page = await controller.events({
+      address: { kind: "session", sessionId },
+      maxMessages: REWIND_EVENT_LIMIT,
+    }, new AbortController().signal);
+    return (Array.isArray(page?.records) ? page.records : [])
+      .filter(record => record !== null && typeof record === "object" && record.type === "event" && record.event)
+      .map(record => record.event);
+  }
+
+  async #currentSeq(controller, params) {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+    if (sessionId === undefined) throw new Error("session/current-seq requires an open session");
+    const events = await this.#readEvents(controller, sessionId);
+    const last = events.length > 0 ? events[events.length - 1] : undefined;
+    return { seq: typeof last?.seq === "number" ? last.seq : 0 };
+  }
+
+  /**
+   * Fork the durable prefix before the turn that owns `seq`.
+   *
+   * DSH never deletes events, so rewinding is a fork: the controller copies
+   * the prefix, hands back a new session id, and Paseo reopens that id. A turn
+   * still running is cancelled first — forking an open turn would snapshot it.
+   */
+  async #rewind(controller, params) {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+    if (sessionId === undefined) throw new Error("session/rewind requires an open session");
+    const seq = params.seq;
+    if (!Number.isSafeInteger(seq) || seq < 0) throw new Error("session/rewind requires a valid event seq");
+
+    try {
+      await controller.cancel({ sessionId });
+    } catch {
+      /* idle session */
+    }
+
+    const events = await this.#readEvents(controller, sessionId);
+    const boundary = rewindBoundaryOf(events, seq);
+    if (boundary < 0) throw new Error("cannot rewind past the very first message");
+    const forked = await controller.fork({ sessionId, atSeq: boundary });
+    const newId = typeof forked?.sessionId === "string" ? forked.sessionId : undefined;
+    if (newId === undefined || newId === "") throw new Error("session/rewind returned no session id");
+    this.#sessionId = newId;
+    trace(`rewind ${sessionId} at ${seq} -> ${newId} (boundary ${boundary})`);
+    return { sessionId: newId };
   }
 
   #closeSession() {

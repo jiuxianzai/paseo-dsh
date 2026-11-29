@@ -331,12 +331,22 @@ export class RemoteTransport implements HarnessTransport {
     return this.#unsupported("usage");
   }
 
-  rewind(): never {
-    return this.#unsupported("rewind");
+  async rewind(seq: number): Promise<{ sessionId: string }> {
+    const result = await this.#call<{ sessionId?: string }>(REMOTE_METHODS.sessionRewind, {
+      sessionId: this.#options.sessionId,
+      seq,
+    });
+    if (typeof result?.sessionId !== "string" || result.sessionId === "") {
+      throw new RemoteProtocolError("UNSUPPORTED_CAPABILITY", "host returned no forked session id");
+    }
+    return { sessionId: result.sessionId };
   }
 
-  currentSeq(): never {
-    return this.#unsupported("rewind");
+  async currentSeq(): Promise<number> {
+    const result = await this.#call<{ seq?: number }>(REMOTE_METHODS.sessionCurrentSeq, {
+      sessionId: this.#options.sessionId,
+    });
+    return typeof result?.seq === "number" ? result.seq : 0;
   }
 
   closeChild(): never {

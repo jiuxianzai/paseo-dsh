@@ -32,6 +32,8 @@ export const REMOTE_METHODS = {
   sessionSelectModel: "session/select-model",
   sessionAnswer: "session/answer",
   sessionApproval: "session/approval",
+  sessionRewind: "session/rewind",
+  sessionCurrentSeq: "session/current-seq",
 } as const;
 
 export type RemoteMethod = (typeof REMOTE_METHODS)[keyof typeof REMOTE_METHODS];

@@ -60,6 +60,12 @@ export class MockRemoteChannel implements RemoteChannel {
     if (method === REMOTE_METHODS.sessionHistory) {
       return { events: [] } as TResult;
     }
+    if (method === REMOTE_METHODS.sessionRewind) {
+      return { sessionId: "mock-fork" } as TResult;
+    }
+    if (method === REMOTE_METHODS.sessionCurrentSeq) {
+      return { seq: 42 } as TResult;
+    }
     return {} as TResult;
   }
 

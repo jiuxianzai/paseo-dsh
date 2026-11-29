@@ -124,6 +124,7 @@ async function startHost(t, options = {}) {
   const socketPath = join(home, 'paseo-remote.sock');
 
   let resolves = 0;
+  const forks = [];
   const controller = {
     // First read (resume probe) says "no such session"; the second (scope read)
     // answers with the agent that `create` just made.
@@ -133,7 +134,11 @@ async function startHost(t, options = {}) {
     },
     create: async ({ sessionId }) => ({ sessionId }),
     follow: async function* () {},
-    events: async () => ({ records: [] }),
+    events: async () => ({ records: options.events ?? [] }),
+    fork: async request => {
+      forks.push(request);
+      return { sessionId: options.forkId ?? "forked-1" };
+    },
     prompt: async () => {},
     cancel: async () => {},
     selectModel: async () => ({}),
@@ -157,7 +162,7 @@ async function startHost(t, options = {}) {
   t.after(dispose);
 
   await waitFor(() => existsSync(socketPath));
-  return { socketPath, project, listeners };
+  return { socketPath, project, listeners, forks };
 }
 
 async function openSession(c, project) {
@@ -300,4 +305,50 @@ test('falls through to DSH when no Paseo connection owns the session', async t =
     signal: new AbortController().signal,
   }, () => 'fallthrough');
   assert.equal(result, 'fallthrough');
+});
+
+test('rewind forks the prefix before the turn that owns the seq', async t => {
+  const events = [
+    { type: 'event', event: { seq: 1, type: 'turn/start' } },
+    { type: 'event', event: { seq: 2, type: 'user/message' } },
+    { type: 'event', event: { seq: 3, type: 'assistant/message' } },
+    { type: 'event', event: { seq: 4, type: 'turn/end' } },
+  ];
+  const { socketPath, project, forks } = await startHost(t, { events });
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  const reply = await c.call('session/rewind', { sessionId: 's1', seq: 2 });
+  assert.equal(reply.result.sessionId, 'forked-1');
+  assert.equal(forks.length, 1);
+  assert.equal(forks[0].sessionId, 's1');
+  // turn/start is seq 1, so the kept prefix is everything before it.
+  assert.equal(forks[0].atSeq, 0);
+  c.socket.destroy();
+});
+
+test('current-seq reports the last stored event seq', async t => {
+  const events = [
+    { type: 'event', event: { seq: 1, type: 'turn/start' } },
+    { type: 'event', event: { seq: 7, type: 'turn/end' } },
+  ];
+  const { socketPath, project } = await startHost(t, { events });
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+  const reply = await c.call('session/current-seq', { sessionId: 's1' });
+  assert.equal(reply.result.seq, 7);
+  c.socket.destroy();
+});
+
+test('rewind refuses a seq that is not in the log', async t => {
+  const { socketPath, project } = await startHost(t, { events: [] });
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+  const reply = await c.call('session/rewind', { sessionId: 's1', seq: 99 });
+  assert.ok(reply.error);
+  assert.match(reply.error.message, /not in the session log/);
+  c.socket.destroy();
 });

@@ -185,7 +185,7 @@
 ## 7. 已知边界
 
 1. **历史会话未迁移**：早期导入的会话仍在合并 workspace 里，改 per-session 只能删 agent 后重导，agent id 会变。
-2. **remote 能力缺口**：`permission` 预设读取 / `presets` / `rewind` / `usage` / `plan` 在 remote 下不可用。
+2. **remote 能力缺口**：`permission` 预设读取 / `presets` / `usage` / `plan` 在 remote 下不可用；`rewind` 已接通（fork 持久前缀，`session/rewind` + `session/current-seq`）。
 3. **导入依赖 desktop 存活**：`paseo-remote.sock` 不存在时整轮跳过。
 4. **workspace 数量**：per-session 模式下每个导入会话一个 workspace，长期会变长；`workspaceMode: "shared"` 可回到合并模式。
 5. **跨平台**：非 macOS 的递归 watch 不可用，只能靠 120 秒兜底轮询。

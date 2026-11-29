@@ -151,7 +151,7 @@ DSH agent 问「选 A 还是 B」或要执行需要审批的命令时，Paseo �
 
 ## 已知边界
 
-1. **remote 模式下能力有缺口**：`permission` 预设读取、`presets`、`rewind`、`usage`、`plan` 不可用，composer 会隐藏对应控件。
+1. **remote 模式下能力有缺口**：`permission` 预设读取、`presets`、`usage`、`plan` 不可用，composer 会隐藏对应控件；`rewind` 已支持（fork 持久前缀）。
 2. **导入依赖 DSH 桌面存活**：`paseo-remote.sock` 不存在时整轮跳过，不做无效重试。
 3. **per-session 模式会让侧边栏变长**：每个导入会话一个 workspace；想合并就把 `workspaceMode` 改成 `shared`。
 4. **历史会话不迁移**：早期导入的会话仍在旧 workspace 里，要拆只能删 agent 后重新导入（agent id 会变）。

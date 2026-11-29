@@ -157,7 +157,8 @@ export const REMOTE_PROTOCOL_VERSION = 1;
 | `session/select-model` | 模型/思考档位 |
 | `session/answer` | 回填提问卡片（`requestId` + `{ answers }`） |
 | `session/approval` | 回填审批卡片（`requestId` + `{ behavior: allow\|deny }`） |
-| `session/rewind` | 回退 |
+| `session/rewind` | 回退：fork 到指定 seq 之前的持久前缀，返回新 sessionId |
+| `session/current-seq` | 当前事件 seq，用于给用户消息附加回退 token |
 | `session/command` | 斜杠命令（**未实现**：会让 `runCommand` 抛 `UNSUPPORTED_CAPABILITY`） |
 
 斜杠菜单里的 skill **不单独走 RPC**：`session/open` 的回包带 `commands`，装的是本会话可见的

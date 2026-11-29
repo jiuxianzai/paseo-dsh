@@ -246,3 +246,16 @@ test('shutdown releases the subscription and closes the carrier without killing 
   channel.push({ type: 'status', payload: { sessionId: 's1', status: 'idle' } });
   assert.ok(!calls.some(call => call[0] === 'status'));
 });
+
+test('remote forwards rewind and current-seq to the host', async () => {
+  const { value } = options();
+  const channel = new MockRemoteChannel({ capabilities: { rewind: true } });
+  const transport = createTransport('remote', value, { channel });
+  await transport.start();
+  assert.equal(await transport.currentSeq(), 42);
+  const forked = await transport.rewind(7);
+  assert.deepEqual(forked, { sessionId: 'mock-fork' });
+  const reply = channel.lastParams(REMOTE_METHODS.sessionRewind);
+  assert.equal(reply.seq, 7);
+  assert.equal(reply.sessionId, 's1');
+});
