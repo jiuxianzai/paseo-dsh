@@ -1,6 +1,6 @@
 {
   "name": "dsh-paseo-host",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "DSH-side companion for paseo-dsh: a loopback host socket over the session controller plus workspace, archive, title and live-status sync.",
   "license": "MIT",
