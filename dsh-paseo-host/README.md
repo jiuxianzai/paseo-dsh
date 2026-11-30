@@ -104,7 +104,7 @@ config:
     enabled: true
     socketPath: ''        # 空 = <DSH_HOME>/paseo-remote.sock
     maxMessages: 20
-    historyMessages: 200
+    historyMessages: 1000   # 重开 agent 时重建时间线的窗口（条消息）
     debug: false
   sync:
     paseoRoot: ''         # 空 = ~/.paseo
