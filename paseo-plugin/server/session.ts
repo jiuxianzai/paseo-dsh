@@ -44,6 +44,14 @@ import { UnixSocketChannel } from "./transport/remote/unix-socket-channel";
 import { resolveTransportConfig, type TransportConfig } from "./transport-config";
 import { TimelineBuilder } from "./timeline";
 
+/**
+ * How long a published user row stays claimable by the DSH echo of itself.
+ *
+ * The echo is the durable `user/message` event, which lands within a second or
+ * two of the prompt; the window only has to outlive a slow turn start.
+ */
+const USER_ECHO_WINDOW_MS = 30_000;
+
 /** Modes Paseo offers in the composer. `plan` drives DSH's plan-mode service. */
 export const MODES: ProviderMode[] = [
   { id: "build", label: "Build", description: "Investigate and implement changes directly." },
@@ -199,6 +207,15 @@ export class DshSession {
   #pendingUserMessages = new Map<string, { clientMessageId: string; text: string }>();
   /** User events that arrived before their prompt response carried a seq. */
   #recentUserMessageSeqs = new Map<string, number>();
+  /**
+   * Rows this process already published for a user turn.
+   *
+   * DSH writes its own `user/message` event for every prompt, and the echo does
+   * not carry the client id Paseo sent. Matching on the text is what keeps a
+   * Paseo send from showing up twice, while a message typed in DSH — which
+   * never passes through the prompt path — still gets published.
+   */
+  #outboundUserText: Array<{ text: string; at: number }> = [];
   #childTurnSeq = 0;
   #warnedNoSubsession = false;
   #process: HarnessTransport | undefined;
@@ -699,6 +716,9 @@ export class DshSession {
           boundary === undefined ? undefined : { seq: boundary },
         );
       }
+      // Registered before the request leaves: DSH may publish its durable
+      // `user/message` echo before this call returns.
+      this.#rememberOutboundUserText(line);
       try {
         const result = await process.prompt(line, [{ type: "text", text: line }], prompt.delivery);
         if (isSteer && result.disposition === "unavailable") {
@@ -762,6 +782,9 @@ export class DshSession {
       optimistic = !isSteer && this.#turnId !== null;
       if (optimistic) this.#emitUserMessage(prompt.clientMessageId, label);
 
+      // Same reason: the echo can arrive while this call is still in flight,
+      // and an unmatched echo would be published as a second user row.
+      this.#rememberOutboundUserText(label);
       const result = await process.prompt(
         label,
         blocks.length === 0 ? undefined : blocks,
@@ -845,6 +868,7 @@ export class DshSession {
     // No event from the discarded branch can belong to the new timeline.
     this.#pendingUserMessages.clear();
     this.#recentUserMessageSeqs.clear();
+    this.#outboundUserText = [];
     // The host reads this from its session state after the request completes,
     // closes the old process, and reopens with the new id.
     this.#options.emit({
@@ -870,6 +894,30 @@ export class DshSession {
         ...(revertToken === undefined ? {} : { revertToken }),
       },
     });
+  }
+
+  /** Remember one published user row for the echo that follows it. */
+  #rememberOutboundUserText(text: string): void {
+    if (text === "") return;
+    const now = Date.now();
+    this.#outboundUserText.push({ text, at: now });
+    while (this.#outboundUserText.length > 20) this.#outboundUserText.shift();
+    for (let index = this.#outboundUserText.length - 1; index >= 0; index -= 1) {
+      if (now - (this.#outboundUserText[index]?.at ?? now) > USER_ECHO_WINDOW_MS) {
+        this.#outboundUserText.splice(index, 1);
+      }
+    }
+  }
+
+  /** Consume the echo of a row this process published; `true` means "already shown". */
+  #consumeOutboundUserText(text: string): boolean {
+    const now = Date.now();
+    const index = this.#outboundUserText.findIndex(
+      entry => entry.text === text && now - entry.at <= USER_ECHO_WINDOW_MS,
+    );
+    if (index === -1) return false;
+    this.#outboundUserText.splice(index, 1);
+    return true;
   }
 
   /** Attach a rewind token to an already-published message without a new row. */
@@ -1045,6 +1093,7 @@ export class DshSession {
     this.#pendingSubagentCalls.clear();
     this.#pendingUserMessages.clear();
     this.#recentUserMessageSeqs.clear();
+    this.#outboundUserText = [];
     this.#flushLive();
     this.#clearLive();
     await this.#process?.shutdown();
@@ -1482,6 +1531,27 @@ export class DshSession {
         this.#pendingUserMessages.delete(messageId);
         if (typeof event.seq === "number") {
           this.#emitRewindToken(pending.clientMessageId, pending.text, event.seq);
+        }
+        return;
+      }
+      // A message typed in DSH never travels through the prompt path, so this
+      // echo is the only place it can reach Paseo. Rows this process already
+      // published (Paseo's own sends) are dropped by their text, and DSH's own
+      // context injections (`agent-instructions`, notices) are not user turns.
+      const source = isRecord(data.source) ? data.source : {};
+      if (source.kind === "user") {
+        const text = textBlocks(data.content);
+        if (text !== "" && !this.#consumeOutboundUserText(text)) {
+          const seq = typeof event.seq === "number" ? event.seq : undefined;
+          this.#emitItem({
+            type: "user_message",
+            id: messageId === undefined ? `user:seq:${seq ?? Date.now()}` : `user:${messageId}`,
+            text,
+            // A stable client id the host can dedupe on, and the durable seq so
+            // rewinding this message works the same as one sent from Paseo.
+            clientMessageId: messageId === undefined ? `dsh:${seq ?? Date.now()}` : `dsh:${messageId}`,
+            ...(seq === undefined ? {} : { revertToken: { seq } }),
+          });
         }
       }
       return;
