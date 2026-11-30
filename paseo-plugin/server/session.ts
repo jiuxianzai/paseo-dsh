@@ -52,6 +52,28 @@ import { TimelineBuilder } from "./timeline";
  */
 const USER_ECHO_WINDOW_MS = 30_000;
 
+/**
+ * How often streamed text is republished as the answer row.
+ *
+ * Each republish carries the whole answer so far, and the daemon forwards every
+ * one of them to each attached client. A remote client (the iOS app over the
+ * relay) therefore pays for the full text on every tick, so the window trades a
+ * slightly chunkier typing effect for roughly a third of the traffic: 120ms is
+ * still well under the ~100ms point where steady text starts to look jumpy.
+ */
+const LIVE_FLUSH_MS = 120;
+
+/**
+ * How often streamed text is republished as the answer row.
+ *
+ * Each republish carries the whole answer so far, and the daemon forwards every
+ * one of them to each attached client. A remote client (the iOS app over the
+ * relay) therefore pays for the full text on every tick, so the window trades a
+ * slightly chunkier typing effect for roughly a third of the traffic: 120ms is
+ * still well under the ~100ms point where steady text starts to look jumpy.
+ */
+
+
 /** Modes Paseo offers in the composer. `plan` drives DSH's plan-mode service. */
 export const MODES: ProviderMode[] = [
   { id: "build", label: "Build", description: "Investigate and implement changes directly." },
@@ -1807,13 +1829,13 @@ export class DshSession {
     else live.text += frame.text;
     if (live.timer !== undefined) return;
     // Coalesce token deltas so a long answer does not republish the whole row
-    // hundreds of times; 40ms still reads as continuous typing.
+    // hundreds of times; the window is shared with the child path below.
     live.timer = setTimeout(() => {
       const current = this.#live;
       if (current === undefined) return;
       current.timer = undefined;
       this.#flushLive();
-    }, 40);
+    }, LIVE_FLUSH_MS);
     live.timer.unref?.();
   }
 
@@ -1834,7 +1856,7 @@ export class DshSession {
     if (frame.kind === "reasoning") live.reasoning += frame.text;
     else live.text += frame.text;
     if (live.timer !== undefined) return;
-    live.timer = setTimeout(() => this.#flushChildLive(child), 40);
+    live.timer = setTimeout(() => this.#flushChildLive(child), LIVE_FLUSH_MS);
     live.timer.unref?.();
   }
 
