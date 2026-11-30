@@ -21,6 +21,16 @@ import type { HarnessCapabilities } from "../contract";
 
 export const REMOTE_PROTOCOL_VERSION = 1;
 
+/**
+ * Prefix of the request id this transport sends with `session/prompt`.
+ *
+ * DSH copies it into the durable user message as `source.rpcId`, which is the
+ * only marker that tells a turn Paseo started from one the user typed in the
+ * DSH app. The import sync reads it back to decide whether a stored message
+ * still needs a row on the Paseo side.
+ */
+export const REMOTE_REQUEST_ID_PREFIX = "paseo-";
+
 /** Method names accepted by both sides. Keep them stable; versions gate them. */
 export const REMOTE_METHODS = {
   hello: "hello",

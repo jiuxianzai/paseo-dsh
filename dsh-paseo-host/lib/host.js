@@ -49,8 +49,15 @@ export const HOST_DEFAULTS = {
   socketPath: "",
   /** Follow window size requested from the session controller. */
   maxMessages: 20,
-  /** Message budget for one history replay page, in messages rather than events. */
-  historyMessages: 200,
+  /**
+   * Message budget for one history replay page, in messages rather than events.
+   *
+   * A reopen rebuilds the Paseo timeline from this page alone, so a small
+   * window would silently shorten a long conversation every time the agent is
+   * reopened. The session sync reopens an agent after a turn typed in the DSH
+   * app, which makes that loss visible, hence the larger default.
+   */
+  historyMessages: 1000,
   /** Write startup diagnostics to `<DSH_HOME>/paseo-remote-host.log`. */
   debug: false,
 };

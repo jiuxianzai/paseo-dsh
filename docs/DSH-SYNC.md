@@ -92,6 +92,7 @@ Paseo 桌面
 | `includeBlank` | `false` | 是否导入还没发过消息的空白会话 |
 | `runningFirst` | `true` | 正在跑的会话优先 |
 | `syncArchive` | `true` | DSH 归档已导入会话时，把对应 Paseo agent 也归档 |
+| `syncUserMessages` | `true` | DSH 侧新发的消息补进已导入的 Paseo 会话（见下） |
 
 ### DSH 侧（`dsh-paseo-host`）
 
@@ -104,7 +105,7 @@ Paseo 桌面
       enabled: true
       socketPath: ~/.dsh/paseo-remote.sock
       maxMessages: 20
-      historyMessages: 200
+      historyMessages: 1000
       debug: false
     sync:
       enabled: true
@@ -126,6 +127,12 @@ Paseo 桌面
 
 DSH 里正常新建、发消息。约 2 秒后 Paseo 侧边栏出现同名会话，落到对应工作区；点开就是
 同一条会话，历史、继续对话都可用。
+
+**已导入的会话里再发消息也会补上。** Paseo 只接收「自己打开着」的会话事件；你在 DSH 里
+发消息时 Paseo 侧通常没打开，这一轮就只有 DSH 有。导入同步会在下一轮扫描时发现「这条
+会话多了一轮用户消息」，把对应 agent 重开一次，Paseo 用 DSH 的持久日志重建时间线，那条
+消息和它后面的回答就都在了。识别用的是请求 id：Paseo 自己发出的消息带 `paseo-` 前缀，
+不会被误补。
 
 ### 回答问题卡片
 
@@ -172,6 +179,7 @@ DSH 里正在跑的会话，Paseo 侧边栏和会话头部会显示「运行中�
 4. **历史会话不迁移**：早期导入的会话仍在旧 workspace 里，要拆只能删 agent 后重新导入（agent id 会变）。
 5. **非 macOS 的递归 watch 不可用**：Linux 上退回 120 秒兜底轮询，功能不损，只是慢一点。
 6. **DSH → Paseo 的归档只对已导入会话生效**：DSH 里归档一个从未导入到 Paseo 的会话不会产生任何操作；恢复默认关闭。
+7. **补消息靠重开 agent**：Paseo 的插件 API 不能直接往时间线追加一条用户消息，所以补历史只能是「重开一次会话 + replay」。重开会用 DSH 里最近 `historyMessages` 条消息重建时间线（默认 1000），更早的滚动历史在 Paseo 侧的缓存会被裁掉；DSH 里的原文不受影响。正在跑的会话不会重开。
 
 ## 验证
 

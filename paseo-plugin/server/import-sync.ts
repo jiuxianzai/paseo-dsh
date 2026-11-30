@@ -26,6 +26,7 @@ import { existsSync, readFileSync, readdirSync, statSync, watch, writeFileSync, 
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { UnixSocketChannel } from "./transport/remote/unix-socket-channel";
+import { REMOTE_REQUEST_ID_PREFIX } from "./transport/remote/protocol";
 import { resolveTransportConfig } from "./transport-config";
 import { PROVIDER_ID } from "./provider";
 import { connectDaemonImporter, type DaemonImporter } from "./import-daemon";
@@ -52,6 +53,70 @@ export function importSyncStatePath(home = join(homedir(), ".paseo")): string {
 interface ImportSyncState {
   version: 1;
   sessions: Record<string, ImportSyncLedgerEntry>;
+}
+
+/** The newest user turn the user typed in the DSH app for one stored session. */
+interface StoredUserTurn {
+  /** Newest user seq seen, Paseo's own sends included. */
+  seq: number;
+  /** Whether any of those turns came from the DSH app rather than Paseo. */
+  remote: boolean;
+}
+
+/**
+ * readStoredUserTurnSince reports the user turns after `sinceSeq`.
+ *
+ * Injected context (skills, runtime snapshots, approvals) also arrives as a
+ * `user/message`; only `source.kind === "user"` is a real prompt. Paseo's own
+ * sends ride in an agent-message wrapper, whose timeline row already exists.
+ * A newer Paseo send must not hide an older DSH one, so every turn in the range
+ * is inspected instead of just the last.
+ */
+async function readStoredUserTurnSince(
+  request: (method: string, params?: unknown) => Promise<unknown>,
+  sessionId: string,
+  sinceSeq: number,
+): Promise<StoredUserTurn | null> {
+  const page = (await request("session/history", { sessionId })) as { events?: unknown } | undefined;
+  const events = Array.isArray(page?.events) ? page.events : [];
+  let newest = 0;
+  let remote = false;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event === null || typeof event !== "object") continue;
+    const record = event as Record<string, unknown>;
+    if (record.type !== "user/message") continue;
+    const seq = record.seq;
+    if (typeof seq !== "number" || seq <= sinceSeq) continue;
+    const data = record.data !== null && typeof record.data === "object"
+      ? (record.data as Record<string, unknown>)
+      : {};
+    const source = data.source !== null && typeof data.source === "object"
+      ? (data.source as Record<string, unknown>)
+      : {};
+    if (source.kind !== "user") continue;
+    if (contentText(data.content).startsWith("<paseo-system")) continue;
+    if (seq > newest) newest = seq;
+    const rpcId = typeof source.rpcId === "string" ? source.rpcId : null;
+    if (rpcId === null || !rpcId.startsWith(REMOTE_REQUEST_ID_PREFIX)) remote = true;
+  }
+  if (newest === 0) return null;
+  return { seq: newest, remote };
+}
+
+/** How far back a missed turn is worth a reopen, and how often one session may. */
+const CATCH_UP_WINDOW_MS = 6 * 60 * 60 * 1000;
+const CATCH_UP_COOLDOWN_MS = 15_000;
+const CATCH_UP_MAX_PER_PASS = 3;
+
+function contentText(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  return content
+    .map(block => (block !== null && typeof block === "object" && typeof (block as { text?: unknown }).text === "string"
+      ? (block as { text: string }).text
+      : ""))
+    .join("\n")
+    .trim();
 }
 
 function readJsonFile(path: string): unknown {
@@ -81,6 +146,7 @@ function readState(path = importSyncStatePath()): ImportSyncState {
         updatedAt,
         importedAt,
         ...(typeof entry.agentId === "string" ? { agentId: entry.agentId } : {}),
+        ...(typeof entry.lastUserSeq === "number" ? { lastUserSeq: entry.lastUserSeq } : {}),
       };
     }
   }
@@ -356,6 +422,115 @@ async function mirrorArchivedSessions(input: {
   }
 }
 
+/** Last reopen attempt per DSH session, so a noisy log cannot reload in a loop. */
+const catchUpAttempts = new Map<string, number>();
+
+/**
+ * Fill the Paseo timeline for turns the user typed in the DSH app.
+ *
+ * Paseo only sees a prompt it sent itself; a turn started in DSH reaches the
+ * bridge as an event Stream that exists only while the provider session is
+ * open. With Paseo closed (which is when the user is in DSH), the turn is
+ * stored in DSH and never arrives. Reopening the agent makes the daemon rebuild
+ * its timeline from the stored log, which is where the row comes from.
+ *
+ * Every probe is cheap and local: one bounded history read against the desktop
+ * host's socket, and only for sessions whose `updatedAt` moved past the ledger.
+ */
+async function catchUpImportedSessions(input: {
+  sessions: readonly DshSessionSummary[];
+  ledger: Record<string, ImportSyncLedgerEntry>;
+  /** Paseo agents this plugin owns, keyed by the DSH session they wrap. */
+  agents: ReadonlyMap<string, { agentId: string; archivedAt?: string }>;
+  /** Opens a fresh history connection; `null` means the host is not up. */
+  open: () => Promise<{ request: (method: string, params?: unknown) => Promise<unknown>; close: () => void } | null>;
+  reloadAgent: (agentId: string) => Promise<void>;
+  state: ImportSyncState;
+  statePath: string;
+  log: (line: string) => void;
+  now?: number;
+}): Promise<void> {
+  const now = input.now ?? Date.now();
+  const candidates: Array<{ summary: DshSessionSummary; agentId: string; entry: ImportSyncLedgerEntry }> = [];
+  for (const summary of input.sessions) {
+    if (summary.running || summary.archived) continue;
+    if (summary.updatedAt <= 0) continue;
+    // Older sessions already lost their window; a backfill of months of logs
+    // would be a reload storm, not a catch-up.
+    if (now - summary.updatedAt > CATCH_UP_WINDOW_MS) continue;
+    const owner = input.agents.get(summary.sessionId);
+    if (owner?.archivedAt !== undefined) continue;
+    const known = input.ledger[summary.sessionId];
+    const agentId = known?.agentId ?? owner?.agentId;
+    if (agentId === undefined) continue;
+    // Sessions imported before the ledger recorded ids have no timestamp here;
+    // starting from 0 makes the newest stored turn the first thing they compare.
+    const entry = known ?? (input.ledger[summary.sessionId] = { updatedAt: 0, importedAt: 0, agentId });
+    if (summary.updatedAt <= entry.updatedAt) continue;
+    candidates.push({ summary, agentId, entry });
+  }
+  if (candidates.length === 0) return;
+  candidates.sort((left, right) => right.summary.updatedAt - left.summary.updatedAt);
+
+  let changed = false;
+  let handled = 0;
+  let history: { request: (method: string, params?: unknown) => Promise<unknown>; close: () => void } | null = null;
+  try {
+    for (const { summary, agentId, entry } of candidates) {
+      if (handled >= CATCH_UP_MAX_PER_PASS) break;
+      if (now - (catchUpAttempts.get(summary.sessionId) ?? 0) < CATCH_UP_COOLDOWN_MS) continue;
+      if (history === null) {
+        history = await input.open();
+        if (history === null) return;
+      }
+      let stored: StoredUserTurn | null;
+      try {
+        const connection = history;
+        stored = await readStoredUserTurnSince(
+          (method, params) => connection.request(method, params),
+          summary.sessionId,
+          entry.lastUserSeq ?? 0,
+        );
+      } catch (error) {
+        input.log(`catch-up probe failed ${summary.sessionId}: ${messageOf(error)}`);
+        catchUpAttempts.set(summary.sessionId, now);
+        continue;
+      }
+      // Activity that added no new user turn (an assistant answer written while
+      // the agent was closed) needs no reopen; recording the timestamp keeps it
+      // out of the next pass.
+      if (stored === null) {
+        entry.updatedAt = summary.updatedAt;
+        changed = true;
+        continue;
+      }
+      entry.lastUserSeq = stored.seq;
+      entry.updatedAt = summary.updatedAt;
+      changed = true;
+      handled += 1;
+      if (!stored.remote) {
+        // Every turn in the range came from Paseo; its timeline already has them.
+        continue;
+      }
+      catchUpAttempts.set(summary.sessionId, now);
+      try {
+        await input.reloadAgent(agentId);
+        input.log(`caught up ${summary.sessionId} -> ${agentId} (seq ${stored.seq})`);
+      } catch (error) {
+        input.log(`catch-up reload failed ${summary.sessionId}: ${messageOf(error)}`);
+      }
+    }
+  } finally {
+    history?.close();
+  }
+  if (changed) {
+    // A session with no ledger row yet gets one here, so the record has to come
+    // from the map this pass edited rather than the snapshot it started with.
+    input.state.sessions = input.ledger;
+    writeState(input.state, input.statePath);
+  }
+}
+
 export interface ImportSyncOptions {
   /** Where the daemon keeps its local state; defaults to `~/.paseo`. */
   paseoHome?: string;
@@ -367,6 +542,8 @@ export interface ImportSyncOptions {
   socketPath?: string;
   /** Test seam: runs one `paseo import`; resolves with the agent id. */
   importSession?: (session: ImportPlanQueueEntry) => Promise<{ agentId?: string; alreadyImported?: boolean }>;
+  /** Test seam: reopens one Paseo agent so its provider replays the stored log. */
+  reloadAgent?: (agentId: string) => Promise<void>;
   /** Test seam: opens the daemon-side importer. */
   importer?: () => Promise<DaemonImporter | null>;
   /** Set false in tests that must not touch the filesystem watcher. */
@@ -412,6 +589,32 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
 
   const configPath = importSyncConfigPath(paseoHome);
   const statePath = importSyncStatePath(paseoHome);
+
+  /**
+   * Reopen one Paseo agent so its provider replays the stored session log.
+   *
+   * Paseo only receives events for an agent whose provider session is open, and
+   * a turn typed in the DSH app leaves no row behind when nobody was listening.
+   * Reopening is the one public way to make the daemon rebuild the timeline from
+   * the log it can now read.
+   */
+  const reloadOne = async (agentId: string): Promise<void> => {
+    if (options.reloadAgent !== undefined) return options.reloadAgent(agentId);
+    if (cli === undefined) cli = resolvePaseoCli();
+    if (cli === null) throw new Error("paseo CLI not found");
+    const args = ["agent", "reload", agentId, "--json", "--no-color"];
+    const envHome = process.env.PASEO_HOME?.trim();
+    if (envHome !== undefined && envHome !== "") args.push("--home", envHome);
+    await new Promise<void>((resolve, reject) => {
+      execFile(cli as string, args, { timeout: 120_000, maxBuffer: 1024 * 1024 }, (error, stderr) => {
+        if (error !== null) {
+          reject(new Error(firstLine(String(stderr)) || error.message));
+          return;
+        }
+        resolve();
+      });
+    });
+  };
 
   const importOne = async (entry: ImportPlanQueueEntry): Promise<{ agentId?: string; alreadyImported?: boolean }> => {
     if (options.importSession !== undefined) return options.importSession(entry);
@@ -516,6 +719,38 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
       for (const sessionId of handled) importedSessionIds.add(sessionId);
 
       const plan = planImports({ sessions, importedSessionIds, ledger, config });
+
+      // An imported agent only receives events while its provider session is
+      // open. When the user types in the DSH app with Paseo closed, the turn is
+      // stored in DSH but never reaches the Paseo timeline; reopening the agent
+      // replays the log and fills the gap.
+      if (config.syncUserMessages) {
+        await catchUpImportedSessions({
+          sessions,
+          ledger,
+          agents: readPaseoAgentStates(paseoHome),
+          open: async () => {
+            const history = createChannel(socketPath);
+            try {
+              await history.connect();
+              await history.request("hello", {
+                protocolVersion: 1,
+                client: { name: "dsh-paseo-import-catchup", version: "1" },
+              });
+              return history;
+            } catch (error) {
+              history.close();
+              if (isHostUnavailable(error)) return null;
+              throw error;
+            }
+          },
+          reloadAgent: reloadOne,
+          state,
+          statePath,
+          log,
+        });
+      }
+
       if (plan.length === 0) return;
 
       log(`picked ${plan.length} of ${sessions.length} sessions`);
@@ -547,6 +782,12 @@ export function startImportSync(options: ImportSyncOptions = {}): ImportSyncRunt
               updatedAt: entry.updatedAt,
               importedAt: Date.now(),
               ...(result.agentId !== undefined ? { agentId: result.agentId } : {}),
+              // A re-import replaces the agent, not what the two sides already
+              // agree on: dropping the seq would make the catch-up reopen it
+              // again on the next pass.
+              ...(state.sessions[entry.sessionId]?.lastUserSeq === undefined
+                ? {}
+                : { lastUserSeq: state.sessions[entry.sessionId]!.lastUserSeq }),
             };
             writeState(state, statePath);
             log(

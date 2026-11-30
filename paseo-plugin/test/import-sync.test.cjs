@@ -495,3 +495,191 @@ test("a session that is not archived in DSH is left alone", async () => {
     fs.rmSync(dshHome, { recursive: true, force: true });
   }
 });
+
+/** Fake desktop host: a session list plus one stored log per session. */
+function catchUpFixture(overrides = {}) {
+  const paseoHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-catchup-"));
+  const dshHome = fs.mkdtempSync(path.join(os.tmpdir(), "paseo-catchup-dsh-"));
+  fs.mkdirSync(path.join(dshHome, "storages"), { recursive: true });
+  fs.writeFileSync(path.join(dshHome, "storages", "workspace.json"), JSON.stringify({ global: { archivedSessionIds: [] } }));
+  fs.writeFileSync(
+    path.join(paseoHome, "paseo-dsh-import-sync.json"),
+    JSON.stringify({ enabled: true, sinceDays: 0, maxPerRun: 10, pollMs: 60_000 }),
+  );
+  const now = Date.now();
+  const sid = overrides.sessionId ?? "session-1";
+  const state = {
+    version: 1,
+    sessions: overrides.ledger === false
+      ? {}
+      : { [sid]: { updatedAt: now - 60_000, importedAt: now - 60_000, agentId: `agent-${sid}` } },
+    ...(overrides.state ?? {}),
+  };
+  fs.writeFileSync(sync.importSyncStatePath(paseoHome), JSON.stringify(state));
+
+  const rows = overrides.rows ?? [
+    { sessionId: sid, cwd: "/Users/someone/project", updatedAt: now, running: false, projections: { values: { title: "Live" } } },
+  ];
+  const events = overrides.events ?? [{
+    type: "user/message",
+    seq: 50,
+    data: { id: "message-50", source: { kind: "user", rpcId: "dsh-rpc-50" }, content: [{ type: "text", text: "typed in dsh" }] },
+  }];
+  let historyRequested = 0;
+  const channel = () => ({
+    connected: true,
+    connect: async () => {},
+    request: async (method) => {
+      if (method === "hello") return { protocolVersion: 1 };
+      if (method === "session/history") { historyRequested += 1; return { events }; }
+      return { items: rows };
+    },
+    subscribe: () => () => {},
+    disconnect: () => {},
+    close: () => {},
+  });
+  const reloaded = [];
+  const imported = [];
+  const runtime = sync.startImportSync({
+    paseoHome,
+    dshHome,
+    socketPath: "/tmp/does-not-matter.sock",
+    watch: false,
+    immediate: false,
+    log: () => {},
+    createChannel: channel,
+    importSession: async (entry) => { imported.push(entry.sessionId); return { agentId: `agent-${entry.sessionId}` }; },
+    reloadAgent: async (agentId) => { reloaded.push(agentId); },
+  });
+  return {
+    paseoHome,
+    dshHome,
+    runtime,
+    reloaded,
+    historyReads: () => historyRequested,
+    state: () => JSON.parse(fs.readFileSync(sync.importSyncStatePath(paseoHome), "utf8")),
+    cleanup() {
+      runtime.stop();
+      fs.rmSync(paseoHome, { recursive: true, force: true });
+      fs.rmSync(dshHome, { recursive: true, force: true });
+    },
+  };
+}
+
+test("a user turn typed in DSH reopens the idle Paseo agent once", async () => {
+  const fixture = catchUpFixture();
+  try {
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, ["agent-session-1"]);
+    assert.equal(fixture.state().sessions["session-1"].lastUserSeq, 50);
+
+    // The ledger moved with the log, so the next pass finds nothing new.
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, ["agent-session-1"]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a prompt Paseo sent itself never reopens the agent", async () => {
+  const fixture = catchUpFixture({
+    sessionId: "session-2",
+    events: [{
+      type: "user/message",
+      seq: 70,
+      data: { id: "message-70", source: { kind: "user", rpcId: "paseo-abc" }, content: [{ type: "text", text: "sent from paseo" }] },
+    }],
+  });
+  try {
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, []);
+    assert.equal(fixture.state().sessions["session-2"].lastUserSeq, 70);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("assistant output alone and a running session need no reopen", async () => {
+  const fixture = catchUpFixture({
+    sessionId: "session-3",
+    rows: [
+      { sessionId: "session-3", cwd: "/Users/someone/project", updatedAt: Date.now(), running: true },
+    ],
+    events: [{
+      type: "user/message",
+      seq: 50,
+      data: { id: "message-50", source: { kind: "user" }, content: [{ type: "text", text: "typed in dsh" }] },
+    }],
+  });
+  try {
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, []);
+    assert.equal(fixture.historyReads(), 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("injected context and Paseo's own wrapper are not user turns", async () => {
+  const fixture = catchUpFixture({
+    sessionId: "session-4",
+    events: [
+      { type: "user/message", seq: 40, data: { id: "injected", source: { kind: "skill-catalog" }, content: [{ type: "text", text: "<system-reminder>skills" }] } },
+      { type: "user/message", seq: 41, data: { id: "paseo", source: { kind: "user" }, content: [{ type: "text", text: '<paseo-system version="1" kind="agent-message">' }] } },
+    ],
+  });
+  try {
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, []);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("an agent imported before the ledger recorded ids is still caught up", async () => {
+  const fixture = catchUpFixture({ sessionId: "session-5", ledger: false });
+  try {
+    const dir = path.join(fixture.paseoHome, "agents", "Users-someone-project");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "agent.json"),
+      JSON.stringify({
+        id: "agent-from-file",
+        provider: "deepseek-harness-native",
+        persistence: {
+          metadata: { pluginProviderPersistence: { version: 1, data: { sessionId: "session-5" } } },
+        },
+      }),
+    );
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, ["agent-from-file"]);
+    assert.equal(fixture.state().sessions["session-5"].lastUserSeq, 50);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a newer Paseo send does not hide an older DSH turn", async () => {
+  const fixture = catchUpFixture({
+    sessionId: "session-6",
+    events: [
+      {
+        type: "user/message",
+        seq: 60,
+        data: { id: "message-60", source: { kind: "user", rpcId: "dsh-rpc-60" }, content: [{ type: "text", text: "typed in dsh" }] },
+      },
+      {
+        type: "user/message",
+        seq: 70,
+        data: { id: "message-70", source: { kind: "user", rpcId: "paseo-abc" }, content: [{ type: "text", text: "sent from paseo" }] },
+      },
+    ],
+  });
+  try {
+    await fixture.runtime.runOnce();
+    assert.deepEqual(fixture.reloaded, ["agent-session-6"]);
+    assert.equal(fixture.state().sessions["session-6"].lastUserSeq, 70);
+  } finally {
+    fixture.cleanup();
+  }
+});

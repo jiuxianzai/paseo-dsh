@@ -21,6 +21,7 @@ import type { RemoteChannel } from "./channel";
 import {
   REMOTE_METHODS,
   REMOTE_PROTOCOL_VERSION,
+  REMOTE_REQUEST_ID_PREFIX,
   RemoteProtocolError,
   type RemoteHelloResult,
   type RemoteServerFrame,
@@ -317,7 +318,7 @@ export class RemoteTransport implements HarnessTransport {
     // A stable request id lets the transport retry after a host restart without
     // admitting the same user message twice: the host dedupes on this id.
     return await this.#call(REMOTE_METHODS.sessionPrompt, {
-      requestId: `paseo-${randomUUID()}`,
+      requestId: `${REMOTE_REQUEST_ID_PREFIX}${randomUUID()}`,
       sessionId: sessionId ?? this.#options.sessionId,
       contentBlocks: contentBlocks ?? [{ type: "text", text }],
       ...(delivery === undefined ? {} : { delivery }),

@@ -48,6 +48,13 @@ export interface ImportSyncConfig {
    * reverse direction (Paseo -> DSH) is handled by `dsh-paseo-host`'s sync.
    */
   syncArchive: boolean;
+  /**
+   * Pull a turn the user started in the DSH app into an agent Paseo already
+   * holds. Paseo only learns about a prompt it sent itself, and a session that
+   * is not open receives no events at all, so without this the row is missing
+   * until the agent is reopened by hand.
+   */
+  syncUserMessages: boolean;
 }
 
 export const IMPORT_SYNC_DEFAULTS: Readonly<ImportSyncConfig> = Object.freeze({
@@ -61,6 +68,7 @@ export const IMPORT_SYNC_DEFAULTS: Readonly<ImportSyncConfig> = Object.freeze({
   includeBlank: false,
   runningFirst: true,
   syncArchive: true,
+  syncUserMessages: true,
 });
 
 /**
@@ -75,6 +83,11 @@ export interface ImportSyncLedgerEntry {
   updatedAt: number;
   importedAt: number;
   agentId?: string;
+  /**
+   * DSH seq of the newest user turn this sync has accounted for. A larger seq
+   * means the DSH app appended a message the Paseo timeline does not have yet.
+   */
+  lastUserSeq?: number;
 }
 
 export interface ImportPlanInput {
@@ -179,5 +192,6 @@ export function normalizeImportSyncConfig(raw: unknown): ImportSyncConfig {
     includeBlank: flag("includeBlank", IMPORT_SYNC_DEFAULTS.includeBlank),
     runningFirst: flag("runningFirst", IMPORT_SYNC_DEFAULTS.runningFirst),
     syncArchive: flag("syncArchive", IMPORT_SYNC_DEFAULTS.syncArchive),
+    syncUserMessages: flag("syncUserMessages", IMPORT_SYNC_DEFAULTS.syncUserMessages),
   };
 }
