@@ -195,12 +195,14 @@ test('forwards a question and settles it with the client answer', async t => {
   await once(c.socket, 'connect');
   await openSession(c, project);
 
+  // The desktop UI is open on this session: its composer waits for the user,
+  // so Paseo is the side that answers here.
   const asked = listeners.get('user-questions/request')({
     agent: { session: { id: 's1' } },
     questions: [{ id: 'q1', question: 'Which one?', options: [{ label: 'A' }] }],
     wait: { callId: 'call1', timed: false },
     signal: new AbortController().signal,
-  }, () => 'fallthrough');
+  }, () => new Promise(() => {}));
 
   await waitFor(() => c.framesOf('question').length === 1);
   const frame = c.framesOf('question')[0];
@@ -271,7 +273,9 @@ test('a cancelled question pushes request-cancelled instead of hanging', async t
     agent: { session: { id: 's1' } },
     questions: [{ id: 'q1', question: '?' }],
     signal: controller.signal,
-  }, () => 'fallthrough');
+  }, () => new Promise((_, reject) => {
+    controller.signal.addEventListener('abort', () => reject(new Error('aborted')));
+  }));
   await waitFor(() => c.framesOf('question').length === 1);
 
   controller.abort();
@@ -280,7 +284,7 @@ test('a cancelled question pushes request-cancelled instead of hanging', async t
   c.socket.destroy();
 });
 
-test('a dropped connection rejects the pending card', async t => {
+test('a dropped connection leaves the question to DSH', async t => {
   const { socketPath, project, listeners } = await startHost(t);
   const c = client(socketPath);
   await once(c.socket, 'connect');
@@ -290,11 +294,13 @@ test('a dropped connection rejects the pending card', async t => {
     agent: { session: { id: 's1' } },
     questions: [{ id: 'q1', question: '?' }],
     signal: new AbortController().signal,
-  }, () => 'fallthrough');
+  }, () => new Promise(resolve => setTimeout(() => resolve('dsh-answer'), 50)));
   await waitFor(() => c.framesOf('question').length === 1);
 
+  // Paseo's card dies with the socket; the desktop composer keeps waiting and
+  // its answer is the one the turn uses.
   c.socket.destroy();
-  await assert.rejects(asked, /connection closed/);
+  assert.equal(await asked, 'dsh-answer');
 });
 
 test('falls through to DSH when no Paseo connection owns the session', async t => {
@@ -374,4 +380,67 @@ test('a status transition reaches the client as a frame', async t => {
   await waitFor(() => c.framesOf('status').length === 1);
   assert.deepEqual(c.framesOf('status')[0].payload, { sessionId: 's1', status: 'running' });
   c.socket.destroy();
+});
+
+test('an answer from DSH wins and closes the Paseo card', async t => {
+  const { socketPath, project, listeners } = await startHost(t);
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  let answerFromDsh;
+  const asked = listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{ id: 'q1', question: 'Which one?' }],
+    signal: new AbortController().signal,
+  }, () => new Promise(resolve => { answerFromDsh = resolve; }));
+
+  await waitFor(() => c.framesOf('question').length === 1);
+  answerFromDsh({ answers: [{ id: 'q1', selected: ['from-dsh'] }] });
+
+  assert.deepEqual(await asked, { answers: [{ id: 'q1', selected: ['from-dsh'] }] });
+  // The composer on the Paseo side must not stay open for an answered request.
+  await waitFor(() => c.framesOf('request-cancelled').length === 1);
+  assert.equal(c.framesOf('request-cancelled')[0].requestId, c.framesOf('question')[0].requestId);
+  c.socket.destroy();
+});
+
+test('a headless DSH side still lets Paseo answer', async t => {
+  const { socketPath, project, listeners } = await startHost(t);
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  // No composer below us: the waterfall reports that nobody accepted.
+  const asked = listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{ id: 'q1', question: '?' }],
+    signal: new AbortController().signal,
+  }, () => Promise.reject(new Error('no user-questions answerer accepted the request')));
+
+  await waitFor(() => c.framesOf('question').length === 1);
+  const frame = c.framesOf('question')[0];
+  await c.call('session/answer', {
+    requestId: frame.requestId,
+    answer: { answers: [{ id: 'q1', selected: ['from-paseo'] }] },
+  });
+  assert.deepEqual(await asked, { answers: [{ id: 'q1', selected: ['from-paseo'] }] });
+  c.socket.destroy();
+});
+
+test('a question nobody can answer rejects instead of hanging', async t => {
+  const { socketPath, project, listeners } = await startHost(t);
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  const asked = listeners.get('user-questions/request')({
+    agent: { session: { id: 's1' } },
+    questions: [{ id: 'q1', question: '?' }],
+    signal: new AbortController().signal,
+  }, () => Promise.reject(new Error('no user-questions answerer accepted the request')));
+  await waitFor(() => c.framesOf('question').length === 1);
+
+  c.socket.destroy();
+  await assert.rejects(asked);
 });

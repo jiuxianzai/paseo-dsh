@@ -346,10 +346,12 @@ class Connection {
    * DSH blocks the turn until this promise settles, so both exits are wired:
    * the reply arrives on a later line as `session/answer` / `session/approval`,
    * and a cancelled or dead request rejects instead of hanging forever.
+   *
+   * `requestId` is optional so a caller that also lets DSH's own UI answer can
+   * drop its card afterwards with {@link cancel}.
    */
-  ask(kind, request, signal) {
+  ask(kind, request, signal, requestId = randomUUID()) {
     if (this.#closed) return Promise.reject(new Error("connection closed"));
-    const requestId = randomUUID();
     return new Promise((resolve, reject) => {
       let settled = false;
       const onAbort = () => {
@@ -382,6 +384,20 @@ class Connection {
     if (entry.kind !== kind) throw new Error(`pending request ${requestId} is a ${entry.kind}`);
     entry.cleanup();
     entry.resolve(value);
+  }
+
+  /**
+   * Drop one pending card after another answerer won the race.
+   *
+   * The client is told the request is gone so its composer closes instead of
+   * showing a card whose answer nobody will read.
+   */
+  cancel(requestId) {
+    const entry = this.#pending.get(requestId);
+    if (entry === undefined) return;
+    entry.cleanup();
+    this.send({ frame: { type: "request-cancelled", requestId } });
+    entry.reject(new Error("request cancelled"));
   }
 
   /**
@@ -834,12 +850,46 @@ export function startHostServer(ctx, config = {}) {
         return next();
       }
       trace(`question: routing ${sessionId}`);
-      return connection.ask("question", {
+      // Both sides answer: DSH's own UI keeps its composer (the `next()` chain)
+      // and Paseo gets a card. Whichever answers first ends the turn; the Paseo
+      // card is dismissed when DSH wins so only one composer stays live.
+      const requestId = randomUUID();
+      const remote = connection.ask("question", {
         sessionId,
         callId: request.wait?.callId === undefined ? null : String(request.wait.callId),
         timed: request.wait?.timed === true,
         questions: Array.isArray(request.questions) ? request.questions : [],
-      }, request.signal).then(normalizeAnswer);
+      }, request.signal, requestId).then(normalizeAnswer);
+      const local = Promise.resolve().then(() => next());
+      return new Promise((resolve, reject) => {
+        const failures = [];
+        let settled = false;
+        const settle = (complete) => (value) => {
+          if (settled) return;
+          settled = true;
+          complete(value);
+        };
+        const fail = (error) => {
+          failures.push(error);
+          // Only give up when neither side can answer: no DSH UI (headless) and
+          // no Paseo client are both failures the turn should see.
+          if (settled || failures.length < 2) return;
+          settled = true;
+          reject(failures[0]);
+        };
+        local.then(
+          settle((answer) => {
+            trace("question: answered by DSH");
+            connection.cancel(requestId);
+            resolve(answer);
+          }),
+          fail,
+        );
+        remote.then(settle((answer) => {
+          trace("question: answered by Paseo");
+          resolve(answer);
+        }), fail);
+      });
     });
 
     const offApprovals = root.on("approval/request", (request, next) => {
