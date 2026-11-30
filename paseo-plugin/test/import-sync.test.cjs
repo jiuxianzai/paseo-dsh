@@ -518,7 +518,7 @@ function catchUpFixture(overrides = {}) {
   fs.writeFileSync(sync.importSyncStatePath(paseoHome), JSON.stringify(state));
 
   const rows = overrides.rows ?? [
-    { sessionId: sid, cwd: "/Users/someone/project", updatedAt: now, running: false, projections: { values: { title: "Live" } } },
+    { sessionId: sid, cwd: "/Users/someone/project", updatedAt: now - 5_000, running: false, projections: { values: { title: "Live" } } },
   ];
   const events = overrides.events ?? [{
     type: "user/message",

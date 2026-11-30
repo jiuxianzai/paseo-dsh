@@ -108,6 +108,12 @@ async function readStoredUserTurnSince(
 const CATCH_UP_WINDOW_MS = 6 * 60 * 60 * 1000;
 const CATCH_UP_COOLDOWN_MS = 15_000;
 const CATCH_UP_MAX_PER_PASS = 3;
+/**
+ * A log written this recently may still belong to a turn that is starting: the
+ * session list's `running` flag can lag the first event. Waiting one settle
+ * period lets the flag catch up, and a turn that ended writes again anyway.
+ */
+const CATCH_UP_SETTLE_MS = 3_000;
 
 function contentText(content: unknown): string {
   if (!Array.isArray(content)) return "";
@@ -458,6 +464,7 @@ async function catchUpImportedSessions(input: {
     // Older sessions already lost their window; a backfill of months of logs
     // would be a reload storm, not a catch-up.
     if (now - summary.updatedAt > CATCH_UP_WINDOW_MS) continue;
+    if (now - summary.updatedAt < CATCH_UP_SETTLE_MS) continue;
     const owner = input.agents.get(summary.sessionId);
     if (owner?.archivedAt !== undefined) continue;
     const known = input.ledger[summary.sessionId];
