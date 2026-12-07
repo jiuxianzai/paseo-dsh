@@ -483,6 +483,26 @@ Jobs 面板里也是 running，任务落定后还会自动唤醒新回合），�
 **验证**：node harness/turn-keepalive.mjs —— 起一个 12 秒的后台任务并立刻收尾，断言只有一个 started、
 任务窗口内没有 completed、窗口结束后才结束回合。
 
+### 30. 子任务完成，Paseo 里冒出一个带未读的 agent
+
+**症状**：DSH 里跑一个 subagent（子会话），任务完成后 Paseo 多出一个会话，图标上还有未读标记。
+
+**根因**：import-sync 判断"这行是不是子会话"只看 `projections.values.subagent` 这个投影对象。
+可 DSH 的 `session/list` 行本来就把血缘放在 `parentSessionId`（有些路径还有 `origin: "subagent"`），
+投影要等某些东西物化之后才存在。于是子会话被当成普通会话导进了 Paseo：它自己是一个 agent，
+结束回合就按 attention 规则亮了未读——Paseo 那边没有"这是别人的子任务，别打扰"的信息。
+
+**修法**：`toSessionSummary` 先看行上的血缘（`origin` / `parentSessionId` / `parentSession`），
+投影只作为补充信号；`includeSubagents` 仍然默认 false，所以子会话不再被导入。
+stdio 那条路的 `paseo/sessions` 也把 header 的 `origin` / `parentSession` 带进摘要行，
+免得换个传输又猜一次。
+
+**边界**：Paseo 的 provider 契约里没有"由 provider 发起归档"，所以"完成就自动归档"没法从插件侧
+直接做；让子会话压根不进 Paseo 是同一个效果。已经导进去的历史子会话需要用户手动归档（或者以后
+在 import 侧加一次清理）。
+
+**验证**：`paseo-plugin/test/import-sync.test.cjs` 新增一条：只有血缘、没有投影的行也必须判成子会话。
+
 ---
 
 ## 已知限制（未修，有意为之）

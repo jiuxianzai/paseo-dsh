@@ -683,3 +683,12 @@ test("a newer Paseo send does not hide an older DSH turn", async () => {
     fixture.cleanup();
   }
 });
+
+test('subagent lineage is read from the row, not only from the projection', () => {
+  // DSH's list row carries the header lineage; the subagent projection only
+  // exists once something materialized it. Reading the projection alone imported
+  // finished children as ordinary agents (each one raised the unread marker).
+  assert.equal(sync.toSessionSummary({ sessionId: 'child', cwd: '/tmp/x', parentSessionId: 'root' }).subagent, true);
+  assert.equal(sync.toSessionSummary({ sessionId: 'child', cwd: '/tmp/x', origin: 'subagent' }).subagent, true);
+  assert.equal(sync.toSessionSummary({ sessionId: 'root', cwd: '/tmp/x' }).subagent, false);
+});

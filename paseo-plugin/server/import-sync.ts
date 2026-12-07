@@ -325,7 +325,20 @@ function titleOf(row: Record<string, unknown>): string | null {
   return typeof title === "string" && title !== "" ? title : null;
 }
 
+/**
+ * Whether one `session/list` row is a subagent's child session.
+ *
+ * The row carries the lineage the session header recorded (`parentSessionId`,
+ * and `origin: "subagent"` where the header has it). The `subagent` projection
+ * is an additional signal, not the only one: it only exists once something has
+ * materialized it, so reading it alone imported finished children as ordinary
+ * agents — each one became a Paseo agent that raised the unread marker when its
+ * turn ended.
+ */
 function hasSubagent(row: Record<string, unknown>): boolean {
+  if (row.origin === "subagent") return true;
+  const parent = row.parentSessionId ?? row.parentSession;
+  if (typeof parent === "string" && parent !== "") return true;
   const projections = row.projections;
   if (projections === null || typeof projections !== "object") return false;
   const values = (projections as { values?: unknown }).values;

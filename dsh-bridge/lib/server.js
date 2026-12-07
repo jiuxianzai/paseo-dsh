@@ -827,6 +827,13 @@ export class PaseoHarnessServer {
       ...(snapshot.header.createdAt === undefined
         ? {}
         : { updatedAt: new Date(snapshot.header.createdAt).toISOString() }),
+      // Lineage travels with the row: an importer that cannot see it imports a
+      // finished subagent as an ordinary agent, which then raises the client's
+      // unread marker. The projection that would carry it is not always built.
+      ...(snapshot.header.origin === undefined ? {} : { origin: snapshot.header.origin }),
+      ...(snapshot.header.parentSession === undefined
+        ? {}
+        : { parentSessionId: String(snapshot.header.parentSession) }),
     };
     let handle;
     try {
