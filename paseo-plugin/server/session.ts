@@ -45,6 +45,15 @@ import { resolveTransportConfig, type TransportConfig } from "./transport-config
 import { TimelineBuilder } from "./timeline";
 
 /**
+ * How long a turn stays open after its last background job settles.
+ *
+ * DSH wakes the agent as soon as a job it started reaches a terminal state, so
+ * this window lets that follow-up turn continue the held one instead of showing
+ * a flash of idle between the two.
+ */
+const JOB_SETTLE_GRACE_MS = 4000;
+
+/**
  * How long a published user row stays claimable by the DSH echo of itself.
  *
  * The echo is the durable `user/message` event, which lands within a second or
@@ -258,6 +267,21 @@ export class DshSession {
   #totals = { input: 0, cache: 0, cacheWrite: 0, output: 0 };
   #seenTurns = new Set<number>();
   #seenSteps = new Set<string>();
+  /**
+   * Background jobs this session started that have not settled yet.
+   *
+   * A turn can end while a job it launched is still running. The session is not
+   * idle then — DSH keeps the job in its Jobs list and wakes the agent when it
+   * settles — but Paseo has exactly one lever for "busy": a turn. So the turn
+   * stays open until the last job settles, otherwise the sidebar said "idle"
+   * while the work was still in flight.
+   */
+  #pendingJobs = new Set<string>();
+  /** The agent finished its turn while a job was still pending. */
+  #turnEndPending = false;
+  /** Grace timer before a job-held turn is closed for real. */
+  #jobSettleTimer: ReturnType<typeof setTimeout> | undefined;
+
   /** Tool call start times and the current turn's tool total. */
   #toolStarts = new Map<string, number>();
   #turnTool = { count: 0, ms: 0 };
@@ -1093,9 +1117,24 @@ export class DshSession {
       return;
     }
     this.#turnInterrupted = true;
+    // A stop means "I am done watching this". The background jobs that held the
+    // turn open keep running — the user stopped the turn, not the work — but they
+    // no longer report the session as busy, so a stop lands on a session that
+    // reads as stopped.
+    const heldByJob = this.#turnEndPending;
+    this.#turnEndPending = false;
+    this.#clearJobSettleTimer();
+    this.#pendingJobs.clear();
     this.#flushLive();
     this.#clearLive();
-    await this.#require().cancel();
+    try {
+      await this.#require().cancel();
+    } catch (error) {
+      // A turn held open by a background job has no live turn to cancel; that is
+      // a no-op, not a failure. A cancel that fails on a live turn still counts.
+      if (!heldByJob) throw error;
+      this.#options.log("stop with only a background job running: " + messageOf(error));
+    }
   }
 
   /** Release the process. */
@@ -1103,6 +1142,7 @@ export class DshSession {
     if (this.#closed) return;
     this.#closed = true;
     clearTimeout(this.#usageRefreshTimer);
+    this.#clearJobSettleTimer();
     for (const [id] of this.#pendingPermissions) this.resolvePermission(id, { behavior: "deny", message: "Session closed" });
     for (const child of this.#children.values()) {
       this.#finishChildDisplay(child, "canceled");
@@ -1227,19 +1267,82 @@ export class DshSession {
       return;
     }
     if (payload.status === "running") {
-      if (this.#turnId === null) {
-        this.#toolStarts.clear();
-        this.#turnTool = { count: 0, ms: 0 };
-        this.#turnInterrupted = false;
-        // A later usage refresh must not rewrite the previous turn's row.
-        this.#lastStats = undefined;
+      // A reconnect re-reads the status snapshot, so the same turn can arrive
+      // twice. A second "started" for one turn id would open a second turn in
+      // the daemon; only a genuinely new turn may report one.
+      if (this.#turnId !== null) {
+        // The follow-up turn that a settled job wakes lands inside the turn that
+        // was held open for it, so nothing new is published here.
+        this.#turnEndPending = false;
+        this.#clearJobSettleTimer();
+        return;
       }
-      const turnId = this.#turnId ?? this.#nextTurnId();
+      this.#toolStarts.clear();
+      this.#turnTool = { count: 0, ms: 0 };
+      this.#turnInterrupted = false;
+      // A later usage refresh must not rewrite the previous turn's row.
+      this.#lastStats = undefined;
+      const turnId = this.#nextTurnId();
       this.#turnId = turnId;
       this.#options.emit({ type: "session.turn", sessionId: this.id, turnId, state: "started" });
       return;
     }
+    // Still-working state: the agent answered, but a job it started is running.
+    if (this.#pendingJobs.size > 0) {
+      this.#turnEndPending = true;
+      return;
+    }
     this.#completeTurn();
+  }
+
+  /** Cancel the pending grace timer, if any. */
+  #clearJobSettleTimer(): void {
+    if (this.#jobSettleTimer === undefined) return;
+    clearTimeout(this.#jobSettleTimer);
+    this.#jobSettleTimer = undefined;
+  }
+
+  /**
+   * Track the background jobs this session owns.
+   *
+   * Job lifecycle is a durable session event pair, so this is where "the session
+   * is still working" is known even though no turn is open.
+   */
+  #trackJobEvent(event: { type: string; data?: unknown }): void {
+    if (event.type !== "job/registered" && event.type !== "job/settled") return;
+    const data = isRecord(event.data) ? event.data : {};
+    const jobId = typeof data.jobId === "string" ? data.jobId : undefined;
+    if (jobId === undefined || jobId === "") return;
+    // Copied history does not transfer ownership; only our own jobs keep the
+    // session busy.
+    const owner = typeof data.owner === "string" ? data.owner : undefined;
+    if (owner !== undefined && owner !== this.#dshSessionId) return;
+    if (event.type === "job/registered") {
+      this.#pendingJobs.add(jobId);
+      this.#clearJobSettleTimer();
+      return;
+    }
+    this.#pendingJobs.delete(jobId);
+    if (this.#pendingJobs.size > 0 || !this.#turnEndPending) return;
+    this.#scheduleTurnCompletion();
+  }
+
+  /**
+   * Close a job-held turn once the job is done.
+   *
+   * DSH normally starts the follow-up turn as soon as the last job settles, so
+   * the completion waits one beat: if that turn arrives, it continues the open
+   * turn instead of flashing idle in between. If it does not, the turn ends here.
+   */
+  #scheduleTurnCompletion(): void {
+    this.#clearJobSettleTimer();
+    this.#jobSettleTimer = setTimeout(() => {
+      this.#jobSettleTimer = undefined;
+      if (this.#pendingJobs.size > 0 || !this.#turnEndPending) return;
+      this.#turnEndPending = false;
+      this.#completeTurn();
+    }, JOB_SETTLE_GRACE_MS);
+    this.#jobSettleTimer.unref?.();
   }
 
   /**
@@ -1612,6 +1715,9 @@ export class DshSession {
     // Refresh here so the readout drops without waiting for a turn.
     if (event.type === "compaction/end") void this.refreshUsage();
 
+    // Background-job lifecycle is what keeps a turn open after the answer, so it
+    // must be read before the timeline consumes the event.
+    this.#trackJobEvent(event);
     if (event.type === "tool/call" || event.type === "tool/result") this.#trackToolEvent(event);
     // The live text already reached the same row; the durable message is the
     // authoritative final snapshot and simply replaces it.
