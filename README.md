@@ -21,6 +21,7 @@ DSH 侧是一个 profile bundle。
 
 | 能力 | ACP 接入 | 本项目 |
 | --- | --- | --- |
+| 0.2.27 | 2026-12-07 | **会话只在有对话时才建**：Paseo 点「新建会话」只是读 composer，以前那次 open 会在 DSH 落一条空会话（还顺带建一个空项目）。现在 stdio 桥和 remote host 两条路都等到第一条消息才组合会话；已经存在的会话照旧在打开时恢复，预设 / 模型 / 权限的提前选择排队到组合时应用，断线重连也不丢。<br>**后台任务期间保持运行中**：run_in_background 的任务没跑完时不再提前结束回合，侧边栏一直显示运行中，任务落定后由 DSH 唤醒的续轮接在同一个回合里；停止照旧立刻结束。顺手修掉重连后同一回合重复发 started 的问题。<br>**子任务不再变成 agent**：import-sync 改成从行上的血缘（parentSessionId / origin）判断子会话，不再把 subagent 子会话导成 Paseo agent（那会冒出未读标记）。<br>**remote 传输**：会话可以跑在 DSH 桌面进程里，经 unix socket 驱动；附工作区归属、归档与标题同步，以及 DSH → Paseo 的 import sync。需要同时安装 dsh-paseo-host ≥ 0.1.5。 |
 | `ask_user_question` 提问卡片 | ❌ 模型看不到该工具，也没有应答方 | ✅ Paseo 原生卡片，步进式选项，一次提交 |
 | 计划模式 | ❌ ACP 不承载 modes/plans | ✅ 编辑器里的 Build / Plan 开关，计划先展示再审批 |
 | 思考强度 | ⚠️ 取决于模型 | ✅ 按每个模型**真实声明**的档位渲染 |
