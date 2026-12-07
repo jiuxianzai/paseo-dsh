@@ -133,6 +133,15 @@ function errorOf(error) {
 /** One page big enough to cover a normal session's log for a rewind boundary. */
 const REWIND_EVENT_LIMIT = 5000;
 
+/**
+ * How many deferred open requests the server remembers.
+ *
+ * Only sessions Paseo opened and never messaged are held here, and each entry is
+ * dropped once its session is composed; the cap is a backstop for a client that
+ * opens far more agents than it ever talks to.
+ */
+const PENDING_OPEN_LIMIT = 64;
+
 /** Inclusive boundary before the turn that owns `seq`, mirroring the stdio bridge. */
 function rewindBoundaryOf(events, seq) {
   const at = events.findIndex(event => event?.seq === seq);
@@ -295,12 +304,34 @@ class Connection {
   #pending = new Map();
   /** When `session/open` last claimed the session; the newest connection wins. */
   #openedAt = 0;
+  /**
+   * What `session/open` asked for, kept until the first message composes it:
+   * cwd, preset, and the route the composer picked.
+   */
+  #openRequest;
+  /** sessionId -> the same request, shared with the next connection. */
+  #pendingOpens;
+  /**
+   * Whether the stored DSH session exists yet.
+   *
+   * Paseo opens an agent to read its composer state long before anyone types.
+   * Composing the session for that open wrote an empty, untitled session into
+   * DSH's own list for every new Paseo agent, so composition waits for the
+   * first prompt; until then every read answers as "nothing here yet".
+   */
+  #created = false;
 
-  constructor(ctx, socket, options, onClose) {
+  constructor(ctx, socket, options, onClose, pendingOpens) {
     this.#ctx = ctx;
     this.#socket = socket;
     this.#options = options;
     this.#onClose = onClose;
+    // Server-scoped, keyed by session id: a carrier failure drops the socket and
+    // Paseo reconnects with a fresh connection that only re-sends the identity.
+    // The route and preset described by the first open must survive that, or the
+    // first message would run on the profile default instead of what the
+    // composer showed.
+    this.#pendingOpens = pendingOpens;
   }
 
   start() {
@@ -474,6 +505,10 @@ class Connection {
         // is a memory read here and never resumes a stray session id.
         const sessionId = this.#sessionId;
         if (sessionId === undefined) return { status: "unknown" };
+        // Nothing is running — and nothing is composed — before the first
+        // message. Asking the controller about a session that does not exist
+        // yet is exactly the read that used to force composition.
+        if (!this.#created) return { status: "idle" };
         const resolved = await controller.resolveAgent(sessionId);
         const status =
           resolved !== null && typeof resolved === "object" && "error" in resolved
@@ -512,6 +547,25 @@ class Connection {
         if (typeof params.provider !== "string" || typeof params.model !== "string") {
           throw new Error("session/select-model requires provider and model");
         }
+        // A switch made before the first message is kept for composition: the
+        // route is applied to the Agent, and there is no Agent to apply it to
+        // yet. Reporting it back lets the composer show the choice immediately.
+        if (!this.#created && sessionId === this.#sessionId) {
+          const selection = {
+            provider: params.provider,
+            model: params.model,
+            ...(typeof params.reasoningEffort === "string" ? { reasoningEffort: params.reasoningEffort } : {}),
+          };
+          if (this.#openRequest !== undefined) this.#openRequest.selection = selection;
+          trace(`selection queued until the first message: ${selection.provider}/${selection.model}`);
+          return {
+            selected: {
+              provider: selection.provider,
+              model: selection.model,
+              reasoningEffort: selection.reasoningEffort ?? null,
+            },
+          };
+        }
         return await applySelection(
           controller,
           sessionId,
@@ -525,6 +579,8 @@ class Connection {
         if (registry === undefined) throw new Error("workspaceRegistry is unavailable in this Host");
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
         if (sessionId === undefined) throw new Error("session/archive requires a sessionId");
+        // A session that was never composed has nothing to archive.
+        if (!this.#created && sessionId === this.#sessionId) return {};
         await registry.archiveSession(sessionId);
         return {};
       }
@@ -569,6 +625,8 @@ class Connection {
       ? params.sessionId
       : this.#sessionId;
     if (sessionId === undefined) throw new Error("session/history requires a sessionId");
+    // Nothing has been written yet, so there is no log to page through.
+    if (!this.#created && sessionId === this.#sessionId) return { events: [] };
     const page = await controller.events({
       address: { kind: "session", sessionId },
       maxMessages: this.#options.historyMessages ?? 200,
@@ -587,24 +645,12 @@ class Connection {
       ? params.sessionId
       : randomUUID();
     if (typeof params.cwd !== "string" || params.cwd === "") throw new Error("session/open requires cwd");
-    const registry = this.#ctx.get("workspaceRegistry");
-    let workspace = registry === undefined ? undefined : await registry.resolveByPath(params.cwd);
-    // `resolve` only finds an existing workspace. A session opened in a
-    // directory DSH has not seen yet would otherwise be created without a
-    // workspace id and land in "未分组" — create the record instead of leaving
-    // the grouping to chance.
-    if (workspace === undefined && registry !== undefined && isDirectory(params.cwd)) {
-      try {
-        workspace = await registry.create(params.cwd);
-        trace(`created workspace for ${params.cwd}`);
-      } catch (error) {
-        trace(`workspace create failed for ${params.cwd}: ${errorOf(error).message}`);
-        workspace = undefined;
-      }
-    }
-    // Resume an existing stored session first. `create()` only reuses a blank
-    // session; calling it for a session that already has messages creates a new
-    // one, which is how one Paseo conversation produced two DSH sessions.
+    // Resume an existing stored session first. That is the reopen path: the
+    // conversation is already there, so the composer must be answered completely
+    // (the agent is the scope the slash menu is read against) and nothing new is
+    // written. `create()` only reuses a blank session; calling it for a session
+    // that already has messages creates a new one, which is how one Paseo
+    // conversation produced two DSH sessions.
     let resumed = false;
     try {
       const existing = await controller.resolveAgent(sessionId);
@@ -612,42 +658,154 @@ class Connection {
     } catch {
       resumed = false;
     }
-    if (!resumed) {
-      const created = await controller.create({
-        sessionId,
-        ...(workspace === undefined ? { cwd: params.cwd } : { workspaceId: workspace.id }),
-        ...(typeof params.preset === "string" && params.preset !== "" ? { agentPreset: params.preset } : {}),
-      });
-      if (typeof created?.sessionId === "string" && created.sessionId !== "") sessionId = created.sessionId;
-    }
-    if (workspace !== undefined && ![...workspace.sessionIds].includes(sessionId)) {
-      await workspace.attachSession(sessionId);
-    }
-    if (typeof params.provider === "string" && typeof params.model === "string") {
-      await applySelection(
-        controller,
-        sessionId,
-        params.provider,
-        params.model,
-        typeof params.reasoningEffort === "string" ? params.reasoningEffort : undefined,
-      );
-    }
-    const resolved = await controller.resolveAgent(sessionId);
-    if (resolved !== undefined && resolved !== null && "error" in resolved) {
-      throw Object.assign(new Error(String(resolved.error)), { code: "SESSION_NOT_FOUND" });
-    }
-    // Read the slash menu against the Agent this session actually composed, so
-    // the menu matches the layers the model itself sees.
-    const scope = resolved === undefined || resolved === null ? undefined : resolved.agent;
-    const commands = await userSkills(this.#ctx, params.cwd, scope);
     this.#sessionId = sessionId;
     this.#openedAt = Date.now();
     this.#autoArchive = isInternalWorkspace(params.cwd);
+    // Remember what the composer asked for. A choice made before the first
+    // message still has to reach the session, so it is applied at composition.
+    // A reconnect re-sends only the identity, and that must not forget the
+    // preset or route an earlier open already described.
+    const previous = this.#openRequest ?? this.#pendingOpens?.get(sessionId);
+    const preset = typeof params.preset === "string" && params.preset !== "" ? params.preset : previous?.preset;
+    const selection = typeof params.provider === "string" && typeof params.model === "string"
+      ? {
+          provider: params.provider,
+          model: params.model,
+          ...(typeof params.reasoningEffort === "string" ? { reasoningEffort: params.reasoningEffort } : {}),
+        }
+      : previous?.selection;
+    this.#openRequest = {
+      cwd: params.cwd,
+      ...(preset === undefined ? {} : { preset }),
+      ...(selection === undefined ? {} : { selection }),
+    };
+    if (resumed) {
+      this.#created = true;
+      await this.#adoptStoredSession(controller, params.cwd);
+    } else {
+      // Publish the intent so a reconnect that arrives before the first message
+      // composes with what this open described. A resumed session needs no entry:
+      // the next connection resumes the stored session, route and all.
+      this.#rememberOpenRequest(sessionId);
+    }
+    // Read the slash menu against the Agent this session composed, so the menu
+    // matches the layers the model itself sees. A session that has never had a
+    // message has no Agent: the menu is the global layer, and the agent-scoped
+    // entries join when the first prompt composes it.
+    const resolved = resumed ? await controller.resolveAgent(sessionId) : undefined;
+    const scope = resolved === undefined || resolved === null ? undefined : resolved.agent;
+    const commands = await userSkills(this.#ctx, params.cwd, scope);
+    return { sessionId, commands };
+  }
+
+  /** Publish this connection's open request for the next connection to inherit. */
+  #rememberOpenRequest(sessionId) {
+    const pending = this.#pendingOpens;
+    if (pending === undefined || sessionId === undefined || this.#openRequest === undefined) return;
+    // A reconnect for the same session must not grow the table without bound.
+    if (pending.size >= PENDING_OPEN_LIMIT && !pending.has(sessionId)) {
+      const oldest = pending.keys().next();
+      if (oldest.done !== true) pending.delete(oldest.value);
+    }
+    pending.set(sessionId, { ...this.#openRequest });
+  }
+
+  /** Finish opening a session that already exists: workspace, route, follow. */
+  async #adoptStoredSession(controller, cwd) {
+    const workspace = await this.#prepareWorkspace(cwd);
+    await this.#attachWorkspace(workspace, this.#sessionId);
+    await this.#applyOpenSelection(controller);
+    const resolved = await controller.resolveAgent(this.#sessionId);
+    if (resolved !== undefined && resolved !== null && "error" in resolved) {
+      throw Object.assign(new Error(String(resolved.error)), { code: "SESSION_NOT_FOUND" });
+    }
+    this.#startFollow(controller);
+  }
+
+  /**
+   * Compose the DSH session because a message is actually arriving.
+   *
+   * Everything `session/open` used to do eagerly happens here instead: the
+   * workspace record, the session itself, the route the composer picked, the
+   * follow stream. Keeping "open" and "there is a conversation" apart is what
+   * stops DSH from listing an empty session per Paseo agent.
+   */
+  async #ensureSession(controller) {
+    if (this.#created) return this.#sessionId;
+    const request = this.#openRequest;
+    if (request === undefined) throw new Error("session/prompt requires an open session");
+    const workspace = await this.#prepareWorkspace(request.cwd);
+    const created = await controller.create({
+      sessionId: this.#sessionId,
+      ...(workspace === undefined ? { cwd: request.cwd } : { workspaceId: workspace.id }),
+      ...(request.preset === undefined ? {} : { agentPreset: request.preset }),
+    });
+    const createdId = typeof created?.sessionId === "string" && created.sessionId !== ""
+      ? created.sessionId
+      : this.#sessionId;
+    this.#sessionId = createdId;
+    this.#created = true;
+    // The intent is spent: a later connection resumes the stored session instead.
+    this.#pendingOpens?.delete(this.#sessionId);
+    await this.#attachWorkspace(workspace, createdId);
+    await this.#applyOpenSelection(controller);
+    this.#startFollow(controller);
+    trace(`composed session ${createdId} on first use`);
+    return createdId;
+  }
+
+  /**
+   * The workspace record for one cwd, created on demand.
+   *
+   * `resolve` only finds an existing workspace. A session opened in a directory
+   * DSH has not seen yet would otherwise be created without a workspace id and
+   * land in "未分组" — create the record instead of leaving the grouping to
+   * chance. It is created with the session, not before it: an open that never
+   * gets a message must not leave a project row behind either.
+   */
+  async #prepareWorkspace(cwd) {
+    const registry = this.#ctx.get("workspaceRegistry");
+    if (registry === undefined) return undefined;
+    const existing = await registry.resolveByPath(cwd);
+    if (existing !== undefined || !isDirectory(cwd)) return existing;
+    try {
+      const created = await registry.create(cwd);
+      trace(`created workspace for ${cwd}`);
+      return created;
+    } catch (error) {
+      trace(`workspace create failed for ${cwd}: ${errorOf(error).message}`);
+      return undefined;
+    }
+  }
+
+  /** Attach the session to its workspace once; a repeat is a no-op. */
+  async #attachWorkspace(workspace, sessionId) {
+    if (workspace === undefined || sessionId === undefined) return;
+    if ([...workspace.sessionIds].includes(sessionId)) return;
+    await workspace.attachSession(sessionId);
+  }
+
+  /** Pin the route the composer reported, if it reported one. */
+  async #applyOpenSelection(controller) {
+    const selection = this.#openRequest?.selection;
+    if (selection === undefined || this.#sessionId === undefined) return;
+    await applySelection(
+      controller,
+      this.#sessionId,
+      selection.provider,
+      selection.model,
+      selection.reasoningEffort,
+    );
+  }
+
+  /** Follow the live session's turns; restarting an older stream is safe. */
+  #startFollow(controller) {
+    const sessionId = this.#sessionId;
+    if (sessionId === undefined) return;
     this.#followAbort?.abort();
     const abort = new AbortController();
     this.#followAbort = abort;
     void this.#follow(controller, sessionId, abort.signal);
-    return { sessionId, commands };
   }
 
   async #follow(controller, sessionId, signal) {
@@ -684,8 +842,13 @@ class Connection {
   }
 
   async #prompt(controller, params) {
-    const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
-    if (sessionId === undefined) throw new Error("session/prompt requires an open session");
+    const requested = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
+    if (requested === undefined) throw new Error("session/prompt requires an open session");
+    // The first message is what makes this a conversation: compose the session
+    // now, before the prompt lands, so the turn starts on a real Agent.
+    const sessionId = requested === this.#sessionId
+      ? await this.#ensureSession(controller)
+      : requested;
     const blocks = Array.isArray(params.contentBlocks) ? params.contentBlocks : [];
     const content = blocks
       .filter(block => block !== null && typeof block === "object" && block.type === "text" && typeof block.text === "string")
@@ -715,6 +878,8 @@ class Connection {
   async #cancel(controller, params) {
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
     if (sessionId === undefined) throw new Error("session/cancel requires an open session");
+    // No agent means no turn: cancelling is a no-op, not a failure.
+    if (!this.#created && sessionId === this.#sessionId) return {};
     await controller.cancel({ sessionId });
     return {};
   }
@@ -733,6 +898,8 @@ class Connection {
   async #currentSeq(controller, params) {
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
     if (sessionId === undefined) throw new Error("session/current-seq requires an open session");
+    // An uncomposed session has an empty log, so its boundary is 0.
+    if (!this.#created && sessionId === this.#sessionId) return { seq: 0 };
     const events = await this.#readEvents(controller, sessionId);
     const last = events.length > 0 ? events[events.length - 1] : undefined;
     return { seq: typeof last?.seq === "number" ? last.seq : 0 };
@@ -748,6 +915,10 @@ class Connection {
   async #rewind(controller, params) {
     const sessionId = typeof params.sessionId === "string" ? params.sessionId : this.#sessionId;
     if (sessionId === undefined) throw new Error("session/rewind requires an open session");
+    // Rewinding needs a stored log; a session that never started has none.
+    if (!this.#created && sessionId === this.#sessionId) {
+      throw new Error("session/rewind requires a session that has started");
+    }
     const seq = params.seq;
     if (!Number.isSafeInteger(seq) || seq < 0) throw new Error("session/rewind requires a valid event seq");
 
@@ -771,7 +942,13 @@ class Connection {
   #closeSession() {
     this.#followAbort?.abort();
     this.#followAbort = undefined;
+    // The deferred request deliberately stays in the server-scoped table: a
+    // dropped carrier is exactly when Paseo reconnects and re-opens with the
+    // identity alone, and the next connection needs the route it described. It
+    // is a small object, capped, and dropped as soon as a session is composed.
     this.#sessionId = undefined;
+    this.#openRequest = undefined;
+    this.#created = false;
   }
 
   dispose() {
@@ -932,6 +1109,8 @@ export function startHostServer(ctx, config = {}) {
       }
 
       const connections = new Set();
+      /** Deferred opens, shared across connections so a reconnect keeps them. */
+      const pendingOpens = new Map();
       const mine = sessionId => {
         let best;
         for (const connection of connections) {
@@ -942,7 +1121,9 @@ export function startHostServer(ctx, config = {}) {
       };
       findConnection = mine;
       const server = createServer(socket => {
-        const connection = new Connection(scoped, socket, options, closed => connections.delete(closed));
+        const connection = new Connection(
+          scoped, socket, options, closed => connections.delete(closed), pendingOpens,
+        );
         connections.add(connection);
         connection.start();
       });

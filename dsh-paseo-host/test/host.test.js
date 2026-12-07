@@ -123,16 +123,21 @@ async function startHost(t, options = {}) {
   const project = mkdtempSync(join(tmpdir(), 'paseo-project-'));
   const socketPath = join(home, 'paseo-remote.sock');
 
-  let resolves = 0;
+  // A stored session exists only once `create` ran, or from the start when the
+  // test simulates reopening a conversation that is already on disk.
+  const stored = new Set(options.stored === true ? ['s1'] : []);
+  const creates = [];
+  const selections = [];
+  const attached = [];
+  const workspaces = [];
   const forks = [];
   const controller = {
-    // First read (resume probe) says "no such session"; the second (scope read)
-    // answers with the agent that `create` just made.
-    resolveAgent: async () => {
-      resolves += 1;
-      return resolves >= 2 ? { agent: { status: options.agentStatus } } : undefined;
+    resolveAgent: async sessionId => (stored.has(sessionId) ? { agent: { status: options.agentStatus } } : undefined),
+    create: async request => {
+      creates.push(request);
+      stored.add(request.sessionId);
+      return { sessionId: request.sessionId };
     },
-    create: async ({ sessionId }) => ({ sessionId }),
     follow: async function* () {},
     events: async () => ({ records: options.events ?? [] }),
     fork: async request => {
@@ -141,15 +146,30 @@ async function startHost(t, options = {}) {
     },
     prompt: async () => {},
     cancel: async () => {},
-    selectModel: async () => ({}),
+    selectModel: async request => {
+      selections.push(request);
+      return { selected: request };
+    },
   };
 
   const services = new Map([
     ['sessionController', controller],
     ['workspaceRegistry', {
-      resolveByPath: async () => undefined,
-      create: async () => ({ id: 'wks_1', sessionIds: [], attachSession: async () => {} }),
-      list: () => [],
+      resolveByPath: async () => workspaces[0],
+      create: async path => {
+        const workspace = {
+          id: `wks_${workspaces.length + 1}`,
+          path,
+          sessionIds: [],
+          attachSession: async sessionId => {
+            attached.push(sessionId);
+            workspace.sessionIds.push(sessionId);
+          },
+        };
+        workspaces.push(workspace);
+        return workspace;
+      },
+      list: () => workspaces,
       archivedSessionIds: [],
       archiveSession: async () => {},
     }],
@@ -162,13 +182,30 @@ async function startHost(t, options = {}) {
   t.after(dispose);
 
   await waitFor(() => existsSync(socketPath));
-  return { socketPath, project, listeners, forks };
+  return { socketPath, project, listeners, forks, creates, selections, attached, workspaces };
 }
 
-async function openSession(c, project) {
+async function openSession(c, project, extra = {}) {
   await c.call('hello', { protocolVersion: 1 });
-  const opened = await c.call('session/open', { sessionId: 's1', cwd: project });
+  const opened = await c.call('session/open', { sessionId: 's1', cwd: project, ...extra });
   assert.equal(opened.result.sessionId, 's1');
+  return opened;
+}
+
+/**
+ * Open a session and send one message, which is what composes it.
+ *
+ * Paseo's own sequence: the agent exists in Paseo long before a DSH session
+ * does, and only a prompt makes the conversation real.
+ */
+async function openAndPrompt(c, project, extra = {}) {
+  await openSession(c, project, extra);
+  const prompted = await c.call('session/prompt', {
+    sessionId: 's1',
+    contentBlocks: [{ type: 'text', text: 'hi' }],
+  });
+  assert.equal(prompted.error, undefined);
+  return prompted;
 }
 
 test('hello reports the question capability only when the service exists', async t => {
@@ -323,7 +360,7 @@ test('rewind forks the prefix before the turn that owns the seq', async t => {
   const { socketPath, project, forks } = await startHost(t, { events });
   const c = client(socketPath);
   await once(c.socket, 'connect');
-  await openSession(c, project);
+  await openAndPrompt(c, project);
 
   const reply = await c.call('session/rewind', { sessionId: 's1', seq: 2 });
   assert.equal(reply.result.sessionId, 'forked-1');
@@ -342,7 +379,7 @@ test('current-seq reports the last stored event seq', async t => {
   const { socketPath, project } = await startHost(t, { events });
   const c = client(socketPath);
   await once(c.socket, 'connect');
-  await openSession(c, project);
+  await openAndPrompt(c, project);
   const reply = await c.call('session/current-seq', { sessionId: 's1' });
   assert.equal(reply.result.seq, 7);
   c.socket.destroy();
@@ -352,7 +389,7 @@ test('rewind refuses a seq that is not in the log', async t => {
   const { socketPath, project } = await startHost(t, { events: [] });
   const c = client(socketPath);
   await once(c.socket, 'connect');
-  await openSession(c, project);
+  await openAndPrompt(c, project);
   const reply = await c.call('session/rewind', { sessionId: 's1', seq: 99 });
   assert.ok(reply.error);
   assert.match(reply.error.message, /not in the session log/);
@@ -360,7 +397,7 @@ test('rewind refuses a seq that is not in the log', async t => {
 });
 
 test('session/status answers the live status a mid-turn open would miss', async t => {
-  const { socketPath, project } = await startHost(t, { agentStatus: 'running' });
+  const { socketPath, project } = await startHost(t, { stored: true, agentStatus: 'running' });
   const c = client(socketPath);
   await once(c.socket, 'connect');
   await openSession(c, project);
@@ -444,3 +481,106 @@ test('a question nobody can answer rejects instead of hanging', async t => {
   c.socket.destroy();
   await assert.rejects(asked);
 });
+
+
+test('session/open composes nothing until the first message', async t => {
+  const { socketPath, project, creates, workspaces } = await startHost(t);
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project, { provider: 'deepseek-official', model: 'deepseek-chat' });
+
+  // An open that never gets a message must not leave anything in DSH: an empty
+  // session row (the reported bug) and an empty project row are both writes.
+  assert.equal(creates.length, 0, 'no DSH session is composed by an open');
+  assert.equal(workspaces.length, 0, 'no workspace row either');
+
+  // Every composer read still answers, without composing anything.
+  const status = await c.call('session/status', { sessionId: 's1' });
+  assert.equal(status.result.status, 'idle');
+  const seq = await c.call('session/current-seq', { sessionId: 's1' });
+  assert.equal(seq.result.seq, 0);
+  const history = await c.call('session/history', { sessionId: 's1' });
+  assert.deepEqual(history.result.events, []);
+  assert.equal(creates.length, 0, 'reads compose nothing');
+  assert.equal(workspaces.length, 0, 'reads create no project');
+  c.socket.destroy();
+});
+
+test('the first prompt composes the session the open described', async t => {
+  const { socketPath, project, creates, attached, selections } = await startHost(t);
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project, {
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    preset: 'ptc',
+  });
+  // A composer switch before the first message has to survive to composition.
+  const switched = await c.call('session/select-model', {
+    sessionId: 's1',
+    provider: 'deepseek-official',
+    model: 'deepseek-reasoner',
+  });
+  assert.equal(switched.result.selected.model, 'deepseek-reasoner');
+  assert.equal(creates.length, 0);
+
+  const prompted = await c.call('session/prompt', {
+    sessionId: 's1',
+    contentBlocks: [{ type: 'text', text: 'hi' }],
+  });
+  assert.equal(prompted.error, undefined);
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].sessionId, 's1');
+  assert.equal(creates[0].agentPreset, 'ptc');
+  assert.deepEqual(attached, ['s1']);
+  assert.equal(selections.at(-1).model, 'deepseek-reasoner');
+  c.socket.destroy();
+});
+
+test('a stored session is still resumed at open', async t => {
+  const { socketPath, project, creates, attached } = await startHost(t, { stored: true, agentStatus: 'running' });
+  const c = client(socketPath);
+  await once(c.socket, 'connect');
+  await openSession(c, project);
+
+  // Reopening a conversation must not create a second session, and the live
+  // status still has to reach the client that just reopened it.
+  assert.equal(creates.length, 0);
+  assert.deepEqual(attached, ['s1']);
+  const status = await c.call('session/status', { sessionId: 's1' });
+  assert.equal(status.result.status, 'running');
+  c.socket.destroy();
+});
+
+
+test('a reconnect before the first message keeps what the open described', async t => {
+  const { socketPath, project, creates, selections } = await startHost(t);
+  const first = client(socketPath);
+  await once(first.socket, 'connect');
+  await openSession(first, project, {
+    provider: 'deepseek-official',
+    model: 'deepseek-chat',
+    preset: 'ptc',
+  });
+  first.socket.destroy();
+  await new Promise(resolve => setTimeout(resolve, 50));
+
+  // A carrier failure reconnects with the identity alone; the route and preset
+  // the composer showed must not be forgotten by that second open.
+  const again = client(socketPath);
+  await once(again.socket, 'connect');
+  await again.call('hello', { protocolVersion: 1 });
+  const reopened = await again.call('session/open', { sessionId: 's1', cwd: project });
+  assert.equal(reopened.result.sessionId, 's1');
+  assert.equal(creates.length, 0);
+
+  await again.call('session/prompt', {
+    sessionId: 's1',
+    contentBlocks: [{ type: 'text', text: 'hi' }],
+  });
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].agentPreset, 'ptc');
+  assert.equal(selections.at(-1).model, 'deepseek-chat');
+  again.socket.destroy();
+});
+

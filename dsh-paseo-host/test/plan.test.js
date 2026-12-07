@@ -189,3 +189,28 @@ test('内部插件会话不参与 orphan 兜底', () => {
   assert.equal(plan.attach.length, 0);
 });
 
+
+test('DSH 还没有这个会话时不 attach、也不建项目', () => {
+  // Paseo 建了 agent 但一个字没发：bridge/host 不会组合会话，所以 DSH 侧没有 header。
+  // 为它建项目或 attach 只会在 DSH 里留下一条空行/空项目。
+  const plan = buildPlan({
+    agents: new Map([['a1', agent()]]),
+    paseoWorkspaces: new Map(),
+    headers: [{ id: 'other', cwd: project }],
+    dsh: dsh({ workspaces: [] }),
+  }, { autoCreateWorkspace: true });
+  assert.equal(plan.create.length, 0);
+  assert.equal(plan.attach.length, 0);
+  assert.ok(plan.skip.some(item => item.reason === 'not-in-dsh'));
+});
+
+test('headers 读不到时不做判断，照旧 attach', () => {
+  const plan = buildPlan({
+    agents: new Map([['a1', agent()]]),
+    paseoWorkspaces: new Map(),
+    headers: [],
+    dsh: dsh(),
+  }, { autoCreateWorkspace: false });
+  assert.equal(plan.attach.length, 1);
+  assert.equal(plan.skip.some(item => item.reason === 'not-in-dsh'), false);
+});

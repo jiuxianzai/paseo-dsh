@@ -242,6 +242,15 @@ export class PaseoHarnessServer {
      */
     this.pendingPresets = new Map();
 
+    /**
+     * sessionId -> permission preset chosen before its agent existed. A
+     * permission preset is a session fact applied through the live session, so
+     * a switch arriving while the composer is still being configured is queued
+     * here and applied when the agent is created. Recording it must not create
+     * the session: that is what left empty sessions behind in DSH.
+     */
+    this.pendingPermissions = new Map();
+
     /** sessionId -> { selection, dispose } for live per-agent model control. */
     this.controls = new Map();
     /** sessionId -> { handle } for agents this server owns. */
@@ -366,8 +375,15 @@ export class PaseoHarnessServer {
     // preset rebinding and child composeFrom(), while explicit tool filters hold.
     this.disposeLaunch = await mountLaunchContext(this.ctx, { ...params, cwd });
     // A native composition failure (including a preset shadowing a launch MCP
-    // namespace) is an open failure, not an optional command-discovery failure.
-    if (typeof params.sessionId === 'string') await this.getOrCreateSession(params.sessionId);
+    // namespace) is an open failure, not an optional command-discovery failure —
+    // but only for a session that already owns a conversation. Paseo opens every
+    // agent's session to read its composer state before anyone has typed
+    // anything, and composing a DSH agent for that open persisted an empty,
+    // untitled session into DSH's own session list. A session with no stored log
+    // is therefore composed on its first prompt instead (see createSession).
+    if (typeof params.sessionId === 'string' && await this.hasStoredSession(params.sessionId)) {
+      await this.getOrCreateSession(params.sessionId);
+    }
     this.initialized = true;
     return {
       serverInfo: { name: 'deepseek-harness-paseo-bridge', version: '0.1.0' },
@@ -468,7 +484,12 @@ export class PaseoHarnessServer {
       subagents.interrupt(child.id, { kind: 'user', parentSessionId: child.header.parentSession });
       return { canceled: true };
     }
-    const rec = this.requireSession(params.sessionId);
+    const rec = this.sessions.get(params.sessionId);
+    // Before the first prompt there is no agent and no turn, so there is nothing
+    // to cancel — and composing one here would create the session this bridge
+    // deliberately defers.
+    if (rec === undefined) return { canceled: false };
+    this.assertLiveAgent(rec, params.sessionId);
     rec.handle.agent.cancel({ kind: 'user' });
     return { canceled: true };
   }
@@ -517,7 +538,11 @@ export class PaseoHarnessServer {
 
   /** The live session's next event seq, i.e. the boundary after its last event. */
   currentSeq(params) {
-    this.requireSession(params.sessionId);
+    const rec = this.sessions.get(params.sessionId);
+    // A session that has not started yet has an empty log, so its boundary is 0
+    // rather than an error: reading it must not materialize the session.
+    if (rec === undefined) return { seq: 0 };
+    this.assertLiveAgent(rec, params.sessionId);
     const session = this.ctx.get('sessions')?.get(brandString(params.sessionId));
     return { seq: typeof session?.seq === 'number' ? session.seq : 0 };
   }
@@ -728,7 +753,12 @@ export class PaseoHarnessServer {
     if (service === undefined) throw new Error('agent presets are not mounted in this profile');
     const rec = this.sessions.get(sessionId);
     if (rec === undefined) {
-      this.pendingPresets.set(sessionId, id);
+      // Validate while the choice is still only a queue entry. `select` would
+      // refuse an unknown preset, so resolving here keeps that refusal at the
+      // composer instead of deferring it to the first prompt; `undefined` means
+      // the default. Composing the agent to apply it is exactly what is avoided.
+      const resolved = await service.resolve(id);
+      this.pendingPresets.set(sessionId, resolved.id);
       return;
     }
     this.assertLiveAgent(rec, sessionId);
@@ -881,9 +911,13 @@ export class PaseoHarnessServer {
    * are tagged and handled differently when run.
    */
   async commands(params) {
-    const rec = await this.getOrCreateSession(params.sessionId);
-    this.assertLiveAgent(rec, params.sessionId);
-    const agent = rec.handle.agent;
+    // Reading this menu must not compose the session: Paseo asks for it while
+    // the composer is still empty. Before the first prompt only the layers every
+    // session inherits exist, so an unscoped read is the honest answer — the
+    // agent's own (preset-mounted) contributions join once it is created.
+    const rec = this.sessions.get(params.sessionId);
+    if (rec !== undefined) this.assertLiveAgent(rec, params.sessionId);
+    const agent = rec?.handle.agent;
     const out = [];
     const seen = new Set();
     const commands = this.ctx.get('commands');
@@ -903,7 +937,10 @@ export class PaseoHarnessServer {
     if (skills !== undefined) {
       let list;
       try {
-        list = await skills.list({ cwd: this.cwd, scope: agent });
+        list = await skills.list({
+          cwd: this.cwd,
+          ...(agent === undefined ? {} : { scope: agent }),
+        });
       } catch {
         // A skill source that fails discovery must not take commands down with it.
         list = [];
@@ -924,9 +961,22 @@ export class PaseoHarnessServer {
    * `skill` tool injects it.
    */
   async runCommand(params) {
-    const rec = this.requireSession(params.sessionId);
     const commands = this.ctx.get('commands');
     if (commands === undefined) throw new Error('command registry is not mounted in this profile');
+    let rec = this.sessions.get(params.sessionId);
+    if (rec === undefined) {
+      // `/permission` only records a session fact. The composer switches it while
+      // the session is still being configured, and honoring it must not create a
+      // DSH session before the first prompt, so the choice waits for the agent.
+      if (params.name === 'permission') {
+        this.queuePermission(params.sessionId, params.arguments);
+        return { kind: 'success', text: '' };
+      }
+      // Every other command runs against a live agent. The user asked for it, so
+      // it composes the session now: this is the first thing written to it.
+      rec = await this.getOrCreateSession(params.sessionId);
+    }
+    this.assertLiveAgent(rec, params.sessionId);
     const line = typeof params.arguments === 'string' && params.arguments.trim() !== ''
       ? `/${params.name} ${params.arguments}`
       : `/${params.name}`;
@@ -938,16 +988,41 @@ export class PaseoHarnessServer {
     };
   }
 
+  /**
+   * Queue one permission preset for a session whose agent does not exist yet.
+   *
+   * Mirrors `/permission`'s own admission so the deferred path refuses exactly
+   * what the live path refuses: no argument only reports, an unknown name is an
+   * error rather than a silently dropped pick, and a known name waits for the
+   * agent instead of composing a session to record it.
+   */
+  queuePermission(sessionId, rawArguments) {
+    const requested = typeof rawArguments === 'string' ? rawArguments.trim() : '';
+    if (requested === '') return;
+    const service = this.ctx.get('permissionPresets');
+    if (service !== undefined && !service.names.includes(requested)) {
+      throw new Error(`unknown preset "${requested}" (available: ${service.names.join(', ')})`);
+    }
+    this.pendingPermissions.set(sessionId, requested);
+  }
+
   /** Report the session's permission preset and the switchable ones. */
   async permission(params) {
     const service = this.ctx.get('permissionPresets');
     if (service === undefined) return { available: false, current: null, presets: [] };
-    const rec = await this.getOrCreateSession(params.sessionId);
-    this.assertLiveAgent(rec, params.sessionId);
+    const rec = this.sessions.get(params.sessionId);
+    if (rec !== undefined) this.assertLiveAgent(rec, params.sessionId);
     const presets = [...service.names];
+    // Nothing is recorded before the agent exists, so report the preset a session
+    // created right now would run — including a switch queued by the composer
+    // before the first prompt. Composing the agent just to read this is the
+    // empty-session bug this bridge is avoiding.
+    const current = rec === undefined
+      ? this.pendingPermissions.get(params.sessionId) ?? service.defaultPreset
+      : service.current(rec.handle.agent.session);
     return {
       available: true,
-      current: service.current(rec.handle.agent.session),
+      current,
       presets,
       // Paseo's select only renders a label, so carry DSH's own display name
       // alongside the machine value. `presets` stays untouched for older
@@ -977,11 +1052,12 @@ export class PaseoHarnessServer {
    * rather than defaulted; a fabricated occupancy is worse than none.
    */
   async usage(params) {
-    // Measuring a resumed session needs its agent, and an agent otherwise only
-    // exists after the first prompt. Create it here so a reopened composer shows
-    // its stored occupancy before the next turn, like `commands` and
-    // `permission` already do.
-    const rec = await this.getOrCreateSession(params.sessionId);
+    // Measuring a persisted session needs its agent, and a reopened session is
+    // resumed at initialize for exactly that reason. A session with no log has
+    // nothing measured yet, and composing it to report "nothing" is the bug this
+    // bridge avoids, so the answer is unavailable rather than a fabricated zero.
+    const rec = this.sessions.get(params.sessionId);
+    if (rec === undefined) return { available: false };
     this.assertLiveAgent(rec, params.sessionId);
     const session = rec.handle.agent.session;
     const loggedRoute = session.requestContext?.();
@@ -1240,6 +1316,26 @@ export class PaseoHarnessServer {
     }
   }
 
+  /**
+   * Whether this session id already owns a durable log.
+   *
+   * This is the line between "Paseo is showing me a composer" and "there is a
+   * conversation here". Only the second one may compose a DSH agent at open:
+   * composing the first wrote an empty, untitled session into DSH's session
+   * list every time an agent was created in Paseo. A read that cannot answer
+   * counts as no log, because composing an unwanted session is the failure this
+   * guards against.
+   */
+  async hasStoredSession(sessionId) {
+    const persistence = this.ctx.get('sessionPersistence');
+    if (persistence === undefined) return false;
+    try {
+      return (await persistence.stat(sessionId)) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
   async getOrCreateSession(sessionId) {
     if (this.shuttingDown) throw new Error('paseo bridge is shutting down');
     const existing = this.sessions.get(sessionId);
@@ -1345,6 +1441,21 @@ export class PaseoHarnessServer {
         );
       }
     }
+    // A permission switch made before the agent existed (the composer's own
+    // configure pass) is a session fact, applied here before the first turn.
+    const queuedPermission = this.pendingPermissions.get(sessionId);
+    if (queuedPermission !== undefined) {
+      const permissionPresets = this.ctx.get('permissionPresets');
+      if (permissionPresets !== undefined) {
+        try {
+          permissionPresets.set(handle.agent.session, queuedPermission);
+        } catch (error) {
+          process.stderr.write(
+            `[bridge] queued permission preset "${queuedPermission}" could not be applied: ${String(error?.message ?? error)}\n`,
+          );
+        }
+      }
+    }
     if (this.pendingPlanMode) {
       const planMode = this.ctx.get('planMode');
       if (planMode !== undefined) planMode.set(handle.agent, true);
@@ -1374,11 +1485,31 @@ export class PaseoHarnessServer {
     }
     const rec = this.sessions.get(params.sessionId);
     if (rec === undefined) {
-      if (typeof params.provider === 'string') this.provider = params.provider;
-      if (typeof params.model === 'string') this.model = params.model;
+      // No agent yet: the choice becomes the seed its creation uses. Validate it
+      // here for the same reason the live path does — a route the runtime cannot
+      // serve must be refused while the composer is still configuring, not by the
+      // first prompt of a session that already looked configured.
+      const next = {
+        provider: this.provider,
+        model: this.model,
+        ...(this.reasoningEffort === undefined ? {} : { reasoningEffort: this.reasoningEffort }),
+      };
+      if (typeof params.provider === 'string') next.provider = params.provider;
+      if (typeof params.model === 'string') next.model = params.model;
       if (params.reasoningEffort !== undefined) {
-        this.reasoningEffort = effortOf(params.reasoningEffort);
+        const effort = effortOf(params.reasoningEffort);
+        if (effort === undefined) delete next.reasoningEffort;
+        else next.reasoningEffort = effort;
       }
+      const requested = typeof params.provider === 'string'
+        || typeof params.model === 'string'
+        || params.reasoningEffort !== undefined;
+      if (requested && next.provider !== undefined && next.model !== undefined) {
+        await this.ctx.get('llm')?.resolveCallConfig(next);
+      }
+      this.provider = next.provider;
+      this.model = next.model;
+      this.reasoningEffort = next.reasoningEffort;
       return {
         provider: this.provider,
         model: this.model,

@@ -5,6 +5,7 @@
  * CLI 用同一份计划做 dry-run 预览。
  *
  * 规则（与 README 一致）：
+ *   - DSH 还没有这个会话（Paseo 刚建 agent、还没发消息）→ 跳过：不 attach，也不建项目。
  *   - Paseo 已归档 → DSH 也归档；归档的会话不建项目、不 attach。
  *   - Paseo 未归档 → 找到 cwd 对应的 DSH 工作区就 attach；没有就按需新建。
  *   - DSH 已归档、Paseo 未归档 → 默认不动（避免覆盖用户在 DSH 的主动归档）。
@@ -107,6 +108,15 @@ export function buildPlan(input, options = {}) {
       } else {
         plan.skip.push({ sessionId, reason: 'internal' });
       }
+      continue;
+    }
+
+    // DSH 还没有这个会话：Paseo 刚建了 agent、还没发第一条消息（bridge/host 只在有
+    // 对话时才组合会话），或者会话已经被清理。既没有可 attach 的会话，也不该为它
+    // 建项目——那同样会在 DSH 里留下一条空行。等它真的有对话，下一次同步再处理。
+    // headers 为空表示这一轮没读到（读失败或空 profile），此时不做判断。
+    if (headers.size > 0 && !headers.has(sessionId)) {
+      plan.skip.push({ sessionId, reason: 'not-in-dsh' });
       continue;
     }
 
