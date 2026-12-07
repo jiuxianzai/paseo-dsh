@@ -28,6 +28,11 @@
  * The type errors tsc prints under `--moduleResolution node` are expected; the
  * emitted JavaScript is what runs.
  */
+// Pin the stdio transport: this check asserts the plugin + bridge pair, and a
+// machine whose `~/.paseo/paseo-dsh-transport.json` points at the remote host
+// would exercise a different implementation and skip the bridge entirely.
+process.env.DSH_PASEO_TRANSPORT = "stdio";
+
 const plugin = require("./index.server.js").default;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

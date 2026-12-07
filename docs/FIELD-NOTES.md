@@ -406,6 +406,83 @@ peer/dev 依赖。这样 `requirements.paseo: ">=0.9.2"` 才名副其实。
 > **教训**：**验证脚本也是代码，改 RPC 形状时必须一起跑**。一个"写完就没再执行"的检查不提供
 > 任何保证，它只是把"没验证"伪装成"有验证"。
 
+## 第六轮：只为读 composer 就落一个空会话
+
+### 28. 在 Paseo 新建会话，DSH 侧凭空多一条未命名会话
+
+**症状**：在 Paseo 点「新建会话」但一个字都不发，DSH 自己的会话列表里就多出一条没有标题的空会话；
+每新建一个 Paseo agent 就多一条，历史越用越脏。
+
+**根因**：`initialize` 里为了守住"原生组合失败（比如预设遮蔽了 launch 的 MCP 命名空间）算 open
+失败，而不是可选的功能发现失败"，无条件调 `getOrCreateSession`。`ctx.agents.create` 会立刻把
+header 写进持久化，于是"只是读一下 composer 特性"这一步就把会话落了盘。第 2 条修的是"会话还不
+存在时排队能不能生效"，这一条是"本来就不该创建"——两者是不同的失败。
+
+**修法**：读 composer 和建会话拆成两条路。两边宿主都改，因为它们各自都会在 open 时落一条会话：
+
+- **stdio 桥**（`dsh-bridge`）：`initialize` 只在会话**已有持久化日志**时才创建/恢复 agent
+  （`persistence.stat`），否则把 agent 推迟到第一条 prompt。
+- **remote host**（`dsh-paseo-host`）：`session/open` 只登记 cwd / preset / 路由，
+  **既不建会话也不建工作区**；第一条 `session/prompt` 才 `create` + attach + 应用选择 + 开 follow。
+  已经存在的会话（重连、`paseo import` 回来的）照旧在 open 时恢复。待组合的意图记在 Host 级
+  （按 sessionId），断线重连只重发身份时 composer 的选择不会丢。
+- **工作区同步**（同包的 `sync`）：Paseo 有 agent、DSH 没有 header 时跳过，不为它在 DSH 建项目——
+  否则空项目同样会出现在 DSH 侧。
+
+composer 需要的那几个读接口改成不依赖 agent（host 侧的对应表见
+[`dsh-paseo-host/README.md`](../dsh-paseo-host/README.md#会话生命周期open--组合)），且都守住
+"失败要响亮"：
+
+| 接口 | 未建会话时的答案 | 为什么不是别的东西 |
+|---|---|---|
+| `paseo/commands` | 只读全局层（内置命令 + 用户可调用 skill） | 预设挂载的命令要等 agent，但大多数菜单项在全局层 |
+| `paseo/permission` | 新建会话会用的 `defaultPreset`，含 composer 提前切过的排队值 | 编一个"当前预设"会把用户的选择丢掉 |
+| `paseo/usage` | `{ available: false }` | 编 0 比没有更糟 |
+| `paseo/seq` | `{ seq: 0 }` | 空日志的边界就是 0，不是错误 |
+| `session/cancel` | `{ canceled: false }` | 没有回合可取消，但不能报成失败 |
+| `paseo/command/run` `/permission` | 排队（未知预设照样报错） | 它只记一个会话事实；静默丢弃用户的选择才是缺陷 |
+| 其它命令 | 照常创建会话 | 用户主动执行了它，这就是第一条内容 |
+
+顺带把两条"迟到就静默"的路口收紧：未建会话时选预设先用 `presets.resolve` 校验（未知预设当场报错，
+而不是等到第一条消息才炸），选模型先跑 `llm.resolveCallConfig`（配置 composer 时就拒绝不可服务的路由）。
+
+**代价（有意接受）**：组合相关的错误（坏预设、MCP 命名空间冲突）从 open 推迟到第一条 prompt；
+换来的是一条"没发消息就没有会话"的干净语义。已经发过消息的会话不受影响——它们在 open 时照旧
+恢复，所以重开时上下文用量、命令菜单、历史回放都还在。
+
+**验证**：`node harness/lazy-session.mjs`。它断言四件事：open 之后没有落盘会话、每个读接口都还能
+回答、第一条 prompt 才落盘、同一个 id 重开仍然恢复（用量/命令/历史/seq 边界）。host 侧是
+`dsh-paseo-host/test/host.test.js` 里的四条：open 不建会话和项目、第一条 prompt 建一条且带上
+composer 的 preset/路由、断线重连不丢这份意图、已有的会话照旧在 open 时恢复。
+
+> **教训**：**"为了读状态"和"为了写内容"必须是两条路**。把读接口挂在写路径上，界面上看不出
+> 任何异常——直到用户在另一个客户端里看见自己没写过的东西。
+
+### 29. 后台任务还在跑，Paseo 却显示空闲
+
+**症状**：让 agent 起一个 run_in_background 后台任务，这一轮很快回答完；任务还要跑十几秒，这段时间
+Paseo 会话侧边栏显示空闲，任务结束后又闪一下运行中。
+
+**根因**：Paseo 只有「回合」一个表达忙闲的信号（provider 事件里没有 status），而 DSH 的 agent/status
+在回合结束时就变 idle——后台任务不占回合。所以映射是对的，语义是错的：会话明明还在干活（DSH 的
+Jobs 面板里也是 running，任务落定后还会自动唤醒新回合），界面上却已经收工。
+
+**修法**：插件跟踪本会话的后台任务（job/registered 与 job/settled 这对持久事件，按 owner 过滤掉复制
+来的历史），任务未落定时**不结束回合**：
+
+- agent 报 idle 时若还有未落定的任务，只记 turnEndPending，回合继续开着；
+- 最后一个任务落定后等一个 JOB_SETTLE_GRACE_MS（4s）的窗口：DSH 通常立刻唤醒下一轮，那一轮直接接在
+  这个回合里（不再发一次 started），没有新回合就在窗口结束时收尾；
+- 用户点停止（interrupt）时清空这份挂起状态——停止要立刻显示为停止，任务本身照旧在后台跑；
+- 顺手修掉一个真 bug：断线重连会重读一次状态快照，同一回合因此可能收到两次 running；旧代码每次都发
+  session.turn started，等于给同一个 turnId 开两个回合。现在只有真正的新回合才发。
+
+**有意接受的偏差**：这段窗口里 Paseo 显示运行中，而 DSH 客户端显示空闲（两者信号源不同）。这是用户
+明确选的——「只要还有没跑完的后台任务就算在跑」。
+
+**验证**：node harness/turn-keepalive.mjs —— 起一个 12 秒的后台任务并立刻收尾，断言只有一个 started、
+任务窗口内没有 completed、窗口结束后才结束回合。
+
 ---
 
 ## 已知限制（未修，有意为之）

@@ -266,6 +266,8 @@ npx paseo-dsh probe --base-url <端点> --api-key-env <变量名> --model <模�
 node harness/catalog.mjs      # 列出 provider / 模型 / 每个模型真实支持的思考档位
 node harness/probe.mjs        # 端到端跑一轮提问往返
 node harness/route-test.mjs   # 逐个路由测试可用性
+node harness/lazy-session.mjs # 打开会话不落盘、首条消息才建会话、重开仍能恢复
+node harness/turn-keepalive.mjs # 后台任务未落定时会话保持运行中（回合不被提前结束）
 
 # 插件层检查（断言事件形状，不看界面）
 cd paseo-plugin
